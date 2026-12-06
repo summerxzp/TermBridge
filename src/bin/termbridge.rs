@@ -89,8 +89,14 @@ enum Command {
         #[command(subcommand)]
         action: SkillAction,
     },
-    /// 一键诊断本机 TermBridge 环境（二进制/SSH/凭据/agentd/hosts.toml/IPC/SKILL.md）
+    /// 一键诊断本机 TermBridge 环境（二进制/SSH/凭据/agentd/hosts.toml/IPC/SKILL.md/版本）
     Doctor,
+    /// 检查是否有新版本并输出当前安装方式对应的升级命令
+    Update {
+        /// 仅检查版本状态：发现新版本时以非零退出码返回（便于脚本检测）
+        #[arg(long)]
+        check: bool,
+    },
     /// 向后兼容别名：`termbridge mcp-list`（请使用 `termbridge mcp list`）
     #[command(hide = true)]
     McpList,
@@ -143,7 +149,7 @@ enum SessionAction {
 enum SkillAction {
     /// 一键安装或更新内置 SKILL.md 到 AI 客户端目录（自动探测已安装客户端）
     Install {
-        /// 目标客户端：claude | codex | cursor | trae | opencode | agents | all（省略则自动探测）
+        /// 目标客户端：claude | codex | cursor | trae | opencode | agents | gemini | all（省略则自动探测）
         #[arg(long)]
         client: Option<String>,
         /// 安装到当前项目目录（如 ./.claude/skills/termbridge/SKILL.md、./.trae/skills/...）
@@ -163,9 +169,16 @@ enum SkillAction {
 async fn main() -> Result<()> {
     // 先解析 CLI 参数，避免 --version / --help 触发更新检查与写缓存
     let cli = Cli::parse();
-    // `skill print` 用于管道重定向输出，跳过 stderr 更新提示
-    if !matches!(cli.command, Command::Skill { action: SkillAction::Print }) {
-        termbridge::infrastructure::update_check::check_for_updates();
+    // 短命 CLI 只读已有缓存提示更新，不 spawn 会被瞬间杀掉的后台线程，避免浪费退避窗口；
+    // `skill print`（管道输出）与自带在线检查的 `doctor` / `update` 跳过缓存提示。
+    if !matches!(
+        cli.command,
+        Command::Skill {
+            action: SkillAction::Print
+        } | Command::Doctor
+            | Command::Update { .. }
+    ) {
+        termbridge::infrastructure::update_check::check_for_updates_cached_only();
     }
 
     match cli.command {
@@ -199,6 +212,7 @@ async fn main() -> Result<()> {
             }
         },
         Command::Doctor => cmd_doctor(),
+        Command::Update { check } => cmd_update(check),
         Command::McpList => cmd_mcp_list(),
         Command::SessionList { instance } => cmd_session_list(instance.as_deref()).await,
         Command::SessionApprove { session_id, instance } => {
@@ -1017,6 +1031,11 @@ fn known_skill_targets(project: bool) -> Result<Vec<SkillTarget>> {
             detect_root: home.join(".trae"),
             skill_path: home.join(".trae/skills/termbridge/SKILL.md"),
         },
+        SkillTarget {
+            label: "gemini",
+            detect_root: home.join(".gemini/config"),
+            skill_path: home.join(".gemini/config/skills/termbridge/SKILL.md"),
+        },
     ];
     if let Ok(cwd) = std::env::current_dir() {
         let project_trae = cwd.join(".trae");
@@ -1088,7 +1107,7 @@ fn cmd_skill_install(
                 .collect();
             if matched.is_empty() {
                 anyhow::bail!(
-                    "unknown client '{c}'; supported: claude, codex, cursor, trae, opencode, agents, all (or use --dir <path>)"
+                    "unknown client '{c}'; supported: claude, codex, cursor, trae, opencode, agents, gemini, all (or use --dir <path>)"
                 );
             }
             matched
@@ -1114,7 +1133,7 @@ fn cmd_skill_install(
 
     if client.is_none() && selected.len() == 1 && !selected[0].detect_root.is_dir() {
         println!(
-            "hint: use `--client <claude|codex|cursor|trae|opencode|agents|all>` or `--dir <path>` to target other clients."
+            "hint: use `--client <claude|codex|cursor|trae|opencode|agents|gemini|all>` or `--dir <path>` to target other clients."
         );
     }
     Ok(())
@@ -1416,6 +1435,33 @@ fn cmd_doctor() -> Result<()> {
         println!("✓ SKILL.md         {skill_found} installation(s) synced with v{embedded_ver}");
     }
 
+    // 9. 实时在线版本检查（3s 超时，尊重 TERMBRIDGE_NO_UPDATE_CHECK=1）
+    if termbridge::infrastructure::update_check::is_disabled() {
+        println!("✓ latest version   check disabled (TERMBRIDGE_NO_UPDATE_CHECK)");
+    } else {
+        match termbridge::infrastructure::update_check::check_latest_live(
+            std::time::Duration::from_secs(3),
+        ) {
+            Ok(info) if info.update_available => {
+                warnings += 1;
+                println!(
+                    "! latest version   v{} -> v{} available (run `termbridge update`)",
+                    info.current, info.latest
+                );
+            }
+            Ok(info) => {
+                println!(
+                    "✓ latest version   v{} (up to date, via {})",
+                    info.latest,
+                    info.install_method.label()
+                );
+            }
+            Err(_) => {
+                println!("! latest version   unreachable (offline or GitHub API throttled)");
+            }
+        }
+    }
+
     println!("{:-<72}", "");
     if errors > 0 {
         anyhow::bail!("doctor found {errors} error(s) and {warnings} warning(s)");
@@ -1423,6 +1469,35 @@ fn cmd_doctor() -> Result<()> {
         println!("OK with {warnings} warning(s).");
     } else {
         println!("All checks passed.");
+    }
+    Ok(())
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// update（主动检查新版本并输出精准升级命令）
+// ───────────────────────────────────────────────────────────────────────────
+
+fn cmd_update(check_only: bool) -> Result<()> {
+    let info = termbridge::infrastructure::update_check::check_latest_live(
+        std::time::Duration::from_secs(10),
+    )
+    .map_err(|e| anyhow::anyhow!("failed to query latest TermBridge release: {e}"))?;
+
+    println!("Current version : v{}", info.current);
+    println!("Latest version  : v{}", info.latest);
+    println!("Install channel : {}", info.install_method.label());
+
+    if info.update_available {
+        println!("\nUpdate available: v{} -> v{}", info.current, info.latest);
+        println!("Upgrade command :");
+        println!("  {}", info.install_method.upgrade_command());
+        println!("\nAfter upgrading, sync your local SKILL.md:");
+        println!("  termbridge skill install");
+        if check_only {
+            std::process::exit(1);
+        }
+    } else {
+        println!("\n✓ TermBridge is up to date.");
     }
     Ok(())
 }

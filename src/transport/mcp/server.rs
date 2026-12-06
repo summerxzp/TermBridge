@@ -1120,6 +1120,13 @@ pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../skills/termbridge/SKI
 #[tool_handler]
 impl ServerHandler for TermBridgeServer {
     fn get_info(&self) -> ServerInfo {
+        let mut instructions = String::from(
+            "TermBridge: Remote terminal runtime for AI agents. Read the MCP resource `termbridge://skill` for the full Agent Terminal Protocol (7 rules, completion markers, disconnect/timeout/TUI handling). Discover hosts (list_hosts) and local sessions (list_sessions), bootstrap first-time SSH key auth (bootstrap_host), open standard or persistent daemon sessions (open_session, list_remote_sessions, attach_remote_session, detach_session, restart_remote_daemon), interact via raw PTY bytes (send_input, read_output, send_control, resize, get_session_timeline), recover lost standard sessions (reconnect_session), detect remote environment (detect_remote_env), and transfer or manage files via SFTP (sftp_transfer, sftp_transfer_dir, sftp_mkdir, sftp_list, sftp_remove, sftp_chmod — supported on both standard and persistent sessions). Close sessions when done (close_session).",
+        );
+        if let Some(notice) = crate::infrastructure::update_check::cached_update_notice() {
+            instructions.push(' ');
+            instructions.push_str(&notice);
+        }
         ServerInfo::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -1130,7 +1137,7 @@ impl ServerHandler for TermBridgeServer {
             "termbridge-mcp",
             env!("CARGO_PKG_VERSION"),
         ))
-        .with_instructions("TermBridge: Remote terminal runtime for AI agents. Read the MCP resource `termbridge://skill` for the full Agent Terminal Protocol (7 rules, completion markers, disconnect/timeout/TUI handling). Discover hosts (list_hosts) and local sessions (list_sessions), bootstrap first-time SSH key auth (bootstrap_host), open standard or persistent daemon sessions (open_session, list_remote_sessions, attach_remote_session, detach_session, restart_remote_daemon), interact via raw PTY bytes (send_input, read_output, send_control, resize, get_session_timeline), recover lost standard sessions (reconnect_session), detect remote environment (detect_remote_env), and transfer or manage files via SFTP (sftp_transfer, sftp_transfer_dir, sftp_mkdir, sftp_list, sftp_remove, sftp_chmod — supported on both standard and persistent sessions). Close sessions when done (close_session).")
+        .with_instructions(instructions)
     }
 
     async fn list_resources(

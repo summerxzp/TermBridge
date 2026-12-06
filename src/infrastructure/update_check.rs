@@ -23,9 +23,87 @@ const REPO_NAME: &str = "TermBridge";
 const CACHE_FILE: &str = "update-check.json";
 /// 检查频率上限：24h 内不再发起网络请求（同 chrome-devtools-mcp）
 const THROTTLE_SECS: u64 = 24 * 60 * 60;
+/// 临时占位/网络失败退避窗口：1h 后允许重试（避免一次离线启动锁死 24h）
+const RETRY_BACKOFF_SECS: u64 = 60 * 60;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 当前二进制的安装渠道（用于给出精准的升级命令）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMethod {
+    /// 通过 `npx -y @summerxzp/termbridge-mcp@latest` 临时缓存运行
+    Npx,
+    /// 通过 `npm install -g @summerxzp/termbridge-mcp` 安装
+    NpmGlobal,
+    /// 本地源码构建（`target/debug` 或 `target/release`）
+    SourceBuild,
+    /// 独立安装包（`install.sh` / `install.ps1` / GitHub Releases 手动解压）
+    Standalone,
+}
+
+impl InstallMethod {
+    /// 根据环境变量与可执行文件路径自动探测安装渠道。
+    pub fn detect() -> Self {
+        let exe_str = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let is_npm_env = std::env::var("TERMBRIDGE_INSTALL_METHOD")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("npm"));
+        Self::detect_from(&exe_str, is_npm_env)
+    }
+
+    fn detect_from(exe_path_slash: &str, is_npm_env: bool) -> Self {
+        if exe_path_slash.contains("/_npx/") || exe_path_slash.contains("_npx") {
+            return Self::Npx;
+        }
+        if is_npm_env || exe_path_slash.contains("/node_modules/@summerxzp/") {
+            return Self::NpmGlobal;
+        }
+        if exe_path_slash.contains("/target/debug/") || exe_path_slash.contains("/target/release/") {
+            return Self::SourceBuild;
+        }
+        Self::Standalone
+    }
+
+    /// 面向人类用户的精准升级命令。
+    pub fn upgrade_command(self) -> &'static str {
+        match self {
+            Self::Npx => "npx -y @summerxzp/termbridge-mcp@latest",
+            Self::NpmGlobal => "npm install -g @summerxzp/termbridge-mcp@latest",
+            Self::SourceBuild => "git pull && cargo build --release -p termbridge -p termbridge-auth-helper --bins",
+            Self::Standalone => {
+                #[cfg(windows)]
+                {
+                    "irm https://raw.githubusercontent.com/summerxzp/TermBridge/master/scripts/install.ps1 | iex"
+                }
+                #[cfg(not(windows))]
+                {
+                    "curl -fsSL https://raw.githubusercontent.com/summerxzp/TermBridge/master/scripts/install.sh | sh"
+                }
+            }
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Npx => "npx",
+            Self::NpmGlobal => "npm (global)",
+            Self::SourceBuild => "source build",
+            Self::Standalone => "standalone release",
+        }
+    }
+}
+
+/// 主动在线版本检查结果（供 `termbridge doctor` 与 `termbridge update` 使用）。
+#[derive(Debug, Clone)]
+pub struct LiveVersionCheck {
+    pub current: String,
+    pub latest: String,
+    pub update_available: bool,
+    pub install_method: InstallMethod,
+}
 
 #[derive(Serialize, Deserialize)]
 struct UpdateCache {
@@ -35,18 +113,22 @@ struct UpdateCache {
     checked_at_unix: u64,
 }
 
-/// 启动时检查更新。非阻塞：仅同步读缓存并提示；网络查询在后台线程异步完成。
+pub fn is_disabled() -> bool {
+    std::env::var(UPDATE_CHECK_ENV).is_ok_and(|v| !v.is_empty())
+}
+
+/// 启动时检查更新（适用于长驻进程 `termbridge-mcp`）。
+///
+/// 非阻塞：同步读缓存并提示；超过 24h 时后台线程异步查 GitHub Releases 刷新缓存。
+/// 占位时间戳使用 1h 退避而非 24h，避免一次离线启动把检测锁死一整天。
 pub fn check_for_updates() {
-    if std::env::var(UPDATE_CHECK_ENV).is_ok_and(|v| !v.is_empty()) {
+    if is_disabled() {
         tracing::debug!("update check disabled by {UPDATE_CHECK_ENV}");
         return;
     }
+    let method = InstallMethod::detect();
     // npx -y @summerxzp/termbridge-mcp@latest 每次由 npm 解析版本，避免额外噪声
-    if std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(|s| s.contains("_npx")))
-        .unwrap_or(false)
-    {
+    if method == InstallMethod::Npx {
         tracing::debug!("update check skipped under npx cache");
         return;
     }
@@ -59,43 +141,112 @@ pub fn check_for_updates() {
     // 1) 同步提示：缓存记录的最新版本 > 当前版本（仅提示，不自动安装）
     if let Some(c) = cache.as_ref() {
         if is_newer(&c.version, CURRENT_VERSION) {
-            let is_npm = std::env::var("TERMBRIDGE_INSTALL_METHOD")
-                .is_ok_and(|v| v.eq_ignore_ascii_case("npm"));
-            let upgrade_hint = if is_npm {
-                "npm install -g @summerxzp/termbridge-mcp@latest（或 npx -y @summerxzp/termbridge-mcp@latest）".to_string()
-            } else {
-                format!(
-                    "npm install -g @summerxzp/termbridge-mcp@latest 或到 GitHub Releases 下载：https://github.com/{REPO_OWNER}/{REPO_NAME}/releases"
-                )
-            };
-            // stderr（MCP stdio 通道留 stdout；CLI 无 tracing subscriber 也可见）
-            eprintln!(
-                "\nTermBridge 更新可用：当前 v{CURRENT_VERSION} → v{latest}\n\
-                 升级方式：{upgrade_hint}\n\
-                 升级后运行 `termbridge skill install` 可一键同步 SKILL.md\n\
-                 禁用检查：{UPDATE_CHECK_ENV}=1\n",
-                latest = c.version,
-            );
+            print_stderr_notice(&c.version, method);
         }
     }
 
     // 2) 限频：24h 内已检查过则跳过
-    let stale = cache.as_ref().is_none_or(|c| {
-        now_unix().saturating_sub(c.checked_at_unix) >= THROTTLE_SECS
-    });
+    let now = now_unix();
+    let stale = cache
+        .as_ref()
+        .is_none_or(|c| now.saturating_sub(c.checked_at_unix) >= THROTTLE_SECS);
     if !stale {
         return;
     }
 
-    // 3) 先占位刷新 checked_at（提交流程不阻塞）：即使刷新失败也保持 24h 限频，
-    //    且多个进程并发启动时只有第一个会触发网络请求（同 chrome 先刷新 mtime 再 spawn）
-    write_cache(&path, cache.map_or_else(|| CURRENT_VERSION.to_string(), |c| c.version));
+    // 3) 先写短退避占位时间戳（1h 后可重试）：既防多进程并发重复请求，
+    //    又避免离线失败一次锁死 24h；成功后写完整 24h 时间戳。
+    let backoff_ts = now.saturating_sub(THROTTLE_SECS.saturating_sub(RETRY_BACKOFF_SECS));
+    write_cache_at(
+        &path,
+        cache.map_or_else(|| CURRENT_VERSION.to_string(), |c| c.version),
+        backoff_ts,
+    );
 
-    // 后台线程异步查询 GitHub，结果写回缓存 → 下次启动才会提示
-    std::thread::spawn(move || match fetch_latest_version() {
+    // 后台线程异步查询 GitHub，结果写回缓存 → 下次启动生效
+    std::thread::spawn(move || match fetch_latest_version_with_timeout(FETCH_TIMEOUT) {
         Ok(latest) => write_cache(&path, latest),
-        Err(e) => tracing::debug!("update check refresh failed (retry in 24h): {e}"),
+        Err(e) => tracing::debug!("update check refresh failed (retry in 1h): {e}"),
     });
+}
+
+/// 仅读本地缓存提示更新（适用于短命 CLI 子命令）。
+///
+/// 短命进程若 spawn 后台线程查询会在几十毫秒内被进程退出直接杀掉，反而浪费退避窗口；
+/// 因此普通 CLI 子命令只读已有缓存做提示，刷新由长驻 `termbridge-mcp` 或显式 `doctor`/`update` 完成。
+pub fn check_for_updates_cached_only() {
+    if is_disabled() {
+        return;
+    }
+    let method = InstallMethod::detect();
+    if method == InstallMethod::Npx {
+        return;
+    }
+    let Some(path) = cache_path() else {
+        return;
+    };
+    if let Some(c) = read_cache(&path) {
+        if is_newer(&c.version, CURRENT_VERSION) {
+            print_stderr_notice(&c.version, method);
+        }
+    }
+}
+
+/// 读取本地缓存生成面向 MCP `ServerInfo::instructions` 的简短更新提示（纯本地读，零网络延迟）。
+///
+/// MCP 宿主通常隐藏子进程 `stderr`，因此在 `ServerInfo::instructions` 中附带轻量提示，
+/// 让 Agent 也能感知新版本并在合适时机提醒用户。
+pub fn cached_update_notice() -> Option<String> {
+    if is_disabled() {
+        return None;
+    }
+    let method = InstallMethod::detect();
+    if method == InstallMethod::Npx {
+        return None;
+    }
+    let path = cache_path()?;
+    cached_update_notice_from(&path, CURRENT_VERSION, method)
+}
+
+fn cached_update_notice_from(
+    path: &Path,
+    current: &str,
+    method: InstallMethod,
+) -> Option<String> {
+    let cache = read_cache(path)?;
+    if !is_newer(&cache.version, current) {
+        return None;
+    }
+    Some(format!(
+        "Note: TermBridge update available (v{current} -> v{}); user can upgrade via `{}` and then run `termbridge skill install`.",
+        cache.version,
+        method.upgrade_command(),
+    ))
+}
+
+/// 主动在线检查 GitHub Releases 最新版本，并顺手刷新本地缓存（供 `termbridge doctor` / `termbridge update`）。
+pub fn check_latest_live(timeout: Duration) -> Result<LiveVersionCheck, String> {
+    let latest = fetch_latest_version_with_timeout(timeout).map_err(|e| e.to_string())?;
+    if let Some(path) = cache_path() {
+        write_cache(&path, latest.clone());
+    }
+    let update_available = is_newer(&latest, CURRENT_VERSION);
+    Ok(LiveVersionCheck {
+        current: CURRENT_VERSION.to_string(),
+        latest,
+        update_available,
+        install_method: InstallMethod::detect(),
+    })
+}
+
+fn print_stderr_notice(latest: &str, method: InstallMethod) {
+    eprintln!(
+        "\nTermBridge 更新可用：当前 v{CURRENT_VERSION} → v{latest}\n\
+         升级方式：{cmd}\n\
+         升级后运行 `termbridge skill install` 可一键同步 SKILL.md\n\
+         禁用检查：{UPDATE_CHECK_ENV}=1\n",
+        cmd = method.upgrade_command(),
+    );
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -135,10 +286,14 @@ fn read_cache(path: &Path) -> Option<UpdateCache> {
 }
 
 fn write_cache(path: &Path, version: String) {
+    write_cache_at(path, version, now_unix());
+}
+
+fn write_cache_at(path: &Path, version: String, checked_at_unix: u64) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let cache = UpdateCache { version, checked_at_unix: now_unix() };
+    let cache = UpdateCache { version, checked_at_unix };
     let Ok(bytes) = serde_json::to_vec(&cache) else {
         return;
     };
@@ -160,12 +315,12 @@ fn write_cache(path: &Path, version: String) {
 }
 
 /// 查询 GitHub Releases 最新版 tag（返回去掉前导 v 的版本号）
-fn fetch_latest_version() -> anyhow::Result<String> {
+fn fetch_latest_version_with_timeout(timeout: Duration) -> anyhow::Result<String> {
     let url =
         format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest");
     let agent = ureq::AgentBuilder::new()
         .try_proxy_from_env(true)
-        .timeout(FETCH_TIMEOUT)
+        .timeout(timeout)
         .build();
     let response = agent
         .get(&url)
@@ -246,5 +401,39 @@ mod tests {
         let path = dir.join(CACHE_FILE);
         let _ = fs::remove_file(&path);
         assert!(read_cache(&path).is_none());
+    }
+
+    #[test]
+    fn detect_install_method_from_exe_path() {
+        assert_eq!(
+            InstallMethod::detect_from("/home/u/.npm/_npx/1234/node_modules/@summerxzp/termbridge-linux-x64/termbridge", true),
+            InstallMethod::Npx
+        );
+        assert_eq!(
+            InstallMethod::detect_from("/usr/local/lib/node_modules/@summerxzp/termbridge-linux-x64/termbridge", false),
+            InstallMethod::NpmGlobal
+        );
+        assert_eq!(
+            InstallMethod::detect_from("/home/u/code/TermBridge/target/release/termbridge-mcp", false),
+            InstallMethod::SourceBuild
+        );
+        assert_eq!(
+            InstallMethod::detect_from("/home/u/.local/lib/termbridge/termbridge", false),
+            InstallMethod::Standalone
+        );
+    }
+
+    #[test]
+    fn cached_update_notice_formats_only_when_newer() {
+        let dir = temp_dir("notice");
+        let path = dir.join(CACHE_FILE);
+        write_cache(&path, "0.4.0".to_string());
+        let notice = cached_update_notice_from(&path, "0.3.5", InstallMethod::NpmGlobal)
+            .expect("newer version should produce notice");
+        assert!(notice.contains("v0.3.5 -> v0.4.0"));
+        assert!(notice.contains("npm install -g @summerxzp/termbridge-mcp@latest"));
+
+        assert!(cached_update_notice_from(&path, "0.4.0", InstallMethod::NpmGlobal).is_none());
+        let _ = fs::remove_file(&path);
     }
 }
