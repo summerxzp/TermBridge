@@ -4,9 +4,29 @@
 
 ## 1. 安装
 
-### 方式 A：预构建二进制（推荐）
+### 方式 A：npm 全局安装（推荐）
 
-从 [Releases](../../releases) 下载对应平台压缩包，解压后得到三个二进制：
+```bash
+npm install -g @summerxzp/termbridge-mcp
+```
+
+一次安装同时获得 `termbridge-mcp`（MCP server）和 `termbridge`（CLI）。若只想零安装试用，也可在 MCP 配置中直接使用 `npx -y @summerxzp/termbridge-mcp@latest`。
+
+### 方式 B：一行安装脚本（无需 Node.js）
+
+```bash
+# Linux (x86_64) & macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/summerxzp/TermBridge/master/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64)
+irm https://raw.githubusercontent.com/summerxzp/TermBridge/master/scripts/install.ps1 | iex
+```
+
+### 方式 C：手动下载预构建二进制
+
+从 [Releases](../../releases) 下载对应平台压缩包，解压后得到三个二进制（保持同目录）：
 
 | 文件 | 用途 |
 |------|------|
@@ -14,9 +34,9 @@
 | `termbridge` | 人类管理员 CLI |
 | `termbridge-auth-helper` | 首次认证密码输入 helper |
 
-将三个二进制放到同一目录，并把该目录加入 `PATH`。
+将目录加入 `PATH` 即可。
 
-### 方式 B：从源码构建
+### 方式 D：从源码构建
 
 ```bash
 git clone <repo-url> TermBridge
@@ -31,11 +51,10 @@ cargo build --release
 ## 2. 验证安装
 
 ```bash
-termbridge-mcp --version
-termbridge --version
+termbridge doctor
 ```
 
-两个命令都能输出版本号即安装成功。`termbridge-auth-helper` 不接受参数，无法直接验证，会在首次 bootstrap 时自动调用。
+`termbridge doctor` 会一键检查二进制路径、`termbridge-mcp`、`termbridge-auth-helper`、远端 `agentd`、OpenSSH、`~/.ssh/config`、`hosts.toml`、`SKILL.md` 版本及运行中的 MCP 实例。
 
 ## 3. 配置 SSH Host
 
@@ -86,13 +105,14 @@ termbridge hosts
 
 配置后重启客户端，应能看到 `list_hosts`、`open_session`、`send_input` 等工具。
 
-## 5. 安装 Agent Skill（可选但推荐）
+## 5. 安装 Agent Skill（推荐，一行同步）
 
-将 [`skills/termbridge/SKILL.md`](../skills/termbridge/SKILL.md) 注册到 AI 客户端的 skill 目录。Skill 包含 Agent 操作 TermBridge 的 7 条规则、决策表和反模式，能让 Agent 首次接触就正确使用。
+```bash
+termbridge skill install          # 自动探测并安装内置 SKILL.md 到本地 AI 客户端目录
+termbridge skill status           # 检查已安装版本是否与当前二进制一致
+```
 
-具体注册方式取决于客户端：
-- **Trae / Claude Code**：放到 `.trae/skills/termbridge/SKILL.md` 或客户端 skill 目录
-- **其他**：参考客户端文档
+也可以用 `--client claude|codex|cursor|trae|opencode|agents|all` 或 `--project` 指定目标位置。此外，`termbridge-mcp` 已通过 MCP Resource `termbridge://skill` 直接暴露完整协议，未手工装文件也能被客户端读取。
 
 ## 6. 配置 Host Policy（可选）
 

@@ -27,14 +27,55 @@ TermBridge is an MCP (Model Context Protocol) server that communicates with AI c
 - **Persistent Runtime (optional)**: Opt-in remote daemon for sessions surviving MCP restarts, detach/attach
 - **Host Policy (ADR-0017)**: Per-host connection policy config (`hosts.toml`) declaring auth preference (key / password / auto) and session persistence preference (standard / persistent). No config = identical behavior to 0.1.x
 - **Agent Terminal Protocol**: 7 rules defined in ADR-0013 ensuring Agents handle completion / timeout / disconnect / TUI correctly
-- **Cross-Platform**: Windows / Linux / macOS pre-built binaries (macOS Apple Silicon native, Intel Mac via Rosetta 2), three consumers (CLI + GUI + MCP)
+- **Cross-Platform**: Primary support on Windows x64 & Linux x64, plus CI-built macOS Apple Silicon binaries; three consumers (CLI + GUI + MCP)
 - **Strict Security Boundary**: Host key strict checking, password redaction in logs, SFTP path policy, credentials excluded from MCP schema
 
 ## Installation
 
-### Option 1: npm (Primary Channel, Recommended)
+### Option 1: Global npm Install (Recommended for Daily Use)
 
-Configure your MCP client directly — no manual binary download needed:
+Installs both `termbridge-mcp` (MCP server) and `termbridge` (CLI: `doctor`, `skill install`, `session approve`) into your `PATH` — fast startup and works offline:
+
+```bash
+npm install -g @summerxzp/termbridge-mcp
+termbridge doctor          # verify SSH, auth helper, agentd, hosts.toml, SKILL.md
+termbridge skill install   # auto-detect & sync SKILL.md for your AI client
+```
+
+Register with your MCP client:
+
+```bash
+# Claude Code
+claude mcp add termbridge -- termbridge-mcp
+
+# OpenAI Codex CLI
+codex mcp add termbridge -- termbridge-mcp
+```
+
+Or add to your MCP config (Cursor / Trae / OpenCode / Claude Desktop):
+
+```json
+{
+  "mcpServers": {
+    "termbridge": {
+      "command": "termbridge-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+### Option 2: Zero-Install via `npx`
+
+Great for quick trials or always tracking `@latest`:
+
+```bash
+# Claude Code
+claude mcp add termbridge -- npx -y @summerxzp/termbridge-mcp@latest
+
+# OpenAI Codex CLI
+codex mcp add termbridge -- npx -y @summerxzp/termbridge-mcp@latest
+```
 
 ```json
 {
@@ -47,40 +88,53 @@ Configure your MCP client directly — no manual binary download needed:
 }
 ```
 
-> The thin launcher package `@summerxzp/termbridge-mcp` forwards to the native binary
-> for the current platform; platform packages `@summerxzp/termbridge-<os>-<arch>`
-> (win32-x64 / linux-x64 / darwin-arm64, each containing the full release directory)
-> are installed automatically as optionalDependencies — zero download, zero cache.
-> To update: `npx -y @summerxzp/termbridge-mcp@latest`.
+> The thin launcher package `@summerxzp/termbridge-mcp` automatically installs the native platform package
+> `@summerxzp/termbridge-<os>-<arch>` (win32-x64 / linux-x64 / darwin-arm64) via `optionalDependencies` — zero postinstall downloads.
+> Without a global install, you can still invoke CLI commands via `npx -y -p @summerxzp/termbridge-mcp termbridge <subcommand>` (e.g. `doctor`, `skill install`, `session approve <id>`).
 
-### Option 2: Download Pre-built Binaries
+### Option 3: One-Line Installer (Node-Free)
 
-Download the archive for your platform from [GitHub Release](https://github.com/summerxzp/TermBridge/releases/latest):
+Downloads the release archive from GitHub Releases, verifies SHA256, and installs into `~/.local/lib/termbridge` (symlinked into `~/.local/bin`) or `%LOCALAPPDATA%\TermBridge\bin`:
 
-| Platform | File | Compatibility baseline |
+```bash
+# Linux (x86_64) & macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/summerxzp/TermBridge/master/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64, PowerShell)
+irm https://raw.githubusercontent.com/summerxzp/TermBridge/master/scripts/install.ps1 | iex
+```
+
+### Option 4: Download Pre-built Binaries
+
+Download the archive for your platform from [GitHub Release](https://github.com/summerxzp/TermBridge/releases/latest) (1:1 aligned with npm platform packages):
+
+| Platform | File | Support Tier & Compatibility Baseline |
 |----------|------|------------------------|
-| Windows x86_64 | `termbridge-windows-x86_64.zip` | Win10+ / Server 2016+, static CRT — no Visual C++ Redistributable required |
-| Linux x86_64 | `termbridge-linux-x86_64.tar.gz` | musl static, no glibc or other runtime library dependency (Ubuntu / Debian / RHEL / Rocky / Alpine, ...) |
-| macOS Apple Silicon (M1/M2/M3...) | `termbridge-macos-arm64.tar.gz` | macOS 11+ (Big Sur) |
+| Windows x86_64 | `termbridge-windows-x86_64.zip` | **Primary** — Win10+ / Server 2016+, static CRT — no Visual C++ Redistributable required |
+| Linux x86_64 | `termbridge-linux-x86_64.tar.gz` | **Primary** — musl static, no glibc or other runtime library dependency (Ubuntu / Debian / RHEL / Rocky / Alpine, ...) |
+| macOS Apple Silicon (M1/M2/M3...) | `termbridge-macos-arm64.tar.gz` | **CI-built / Community** — macOS 11+ (Big Sur); built & unit-tested in CI, not tested on physical Mac hardware (issues welcome) |
 
 > **Linux binaries are statically linked with musl** and require no glibc or other runtime libraries. Standard DNS and `/etc/hosts` hostname resolution are supported; environments relying on NSS-specific integrations (mDNS `.local`, SSSD/LDAP hostnames) should resolve the host via a standard DNS name or IP.
 >
-> macOS Intel users: no pre-built package yet. Please build from source, or wait for a future x86_64 macOS release.
+> **Other host architectures**: Linux ARM64 and macOS Intel (`x86_64`) host binaries are not pre-built (Intel Macs cannot run `arm64` binaries); please build from source below. Remote target servers have no such restriction: standard SSH sessions work on any Linux/Unix architecture, and persistent sessions (`persistent=true`) bundle both `linux-x86_64` and `linux-aarch64` `agentd` binaries (both built and unit-tested natively in CI).
 
 Archive contents (flat archive — files are extracted directly to the extraction root):
 
 ```
 ├── termbridge-mcp            MCP server main entry
-├── termbridge                CLI (human admin tool, optional)
+├── termbridge                CLI (human admin tool: doctor / skill / session / connect)
 ├── termbridge-auth-helper    Credential helper (must be in same directory as mcp)
 ├── mcp-config.json           MCP config template
 ├── SKILL.md                  Agent Skill
 ├── README.txt                Quick start
 └── resources/agentd/
-    └── linux-x86_64/         Remote daemon (musl static, runs on any Linux distro; auto-deployed by open_session(persistent=true), no manual action needed)
+    ├── linux-x86_64/         Remote daemon (musl static, auto-deployed by open_session(persistent=true))
+    └── linux-aarch64/        Remote ARM64 daemon (musl static, auto-deployed by remote arch)
 ```
 
-### Option 3: Build from Source
+### Option 5: Build from Source
 
 **Prerequisites**:
 - Rust toolchain (stable, 1.75+ recommended)
@@ -107,28 +161,17 @@ Host my-server
     IdentityFile ~/.ssh/id_ed25519
 ```
 
-### Step 2: Connect to MCP Client
+### Step 2: Run Self-Check & Install Agent Skill
 
-Import `mcp-config.json` into your AI client, or configure manually:
-
-```json
-{
-  "mcpServers": {
-    "termbridge": {
-      "command": "/path/to/termbridge-mcp",
-      "args": []
-    }
-  }
-}
+```bash
+termbridge doctor                   # verify binary, SSH, auth-helper, agentd, hosts.toml, SKILL.md
+termbridge skill install            # auto-detect & sync SKILL.md for Claude / Codex / Cursor / Trae / OpenCode
+termbridge skill status             # check whether installed SKILL.md matches binary version
 ```
 
-> `termbridge-auth-helper` must be in the same directory as `termbridge-mcp`, otherwise first-time authentication falls back to unsupported state.
+> If you extracted binaries manually, keep `termbridge-auth-helper`, `termbridge-mcp`, and `resources/` in the same directory. `termbridge-mcp` also exposes the full protocol as MCP resource `termbridge://skill`, so clients without a local skill file can read it directly.
 
-### Step 3: Install Agent Skill
-
-Install [SKILL.md](skills/termbridge/SKILL.md) into your AI Agent's skill directory to ensure Agent follows Agent Terminal Protocol (ADR-0013).
-
-### Step 4: First Connection to a New Server
+### Step 3: First Connection to a New Server
 
 If the target server doesn't have your SSH public key yet, have the Agent call `bootstrap_host`:
 
@@ -250,8 +293,9 @@ Try IdentityFile authentication
 No IdentityFile → auto-generate ed25519 keypair (~/.ssh/id_ed25519)
     │
     ▼
-Pop up credential input (Windows CredUI / POSIX tty)
+Pop up credential input (CredUI / zenity·kdialog·yad / osascript / ASKPASS / tty)
     ├── User cancels → status: cancelled
+    ├── Timed out    → status: timed_out (default 5 min)
     │
     ▼
 Password SSH authentication (one-time)
@@ -290,6 +334,7 @@ status: bootstrapped
 | `already_configured` | Key authentication already available (SSH Agent or IdentityFile), bootstrap not needed |
 | `bootstrapped` | Password auth + public key deployment + key verification all succeeded |
 | `cancelled` | User cancelled password input |
+| `timed_out` | Prompt timed out without response (default 5 min, configurable via `TERMBRIDGE_PROMPT_TIMEOUT`) |
 | `authentication_failed` | Wrong password |
 | `bootstrap_failed` | Public key deployed but key reconnection verification failed (check sshd config / permissions / SELinux) |
 
@@ -317,7 +362,7 @@ Host *
     UserKnownHostsFile ~/.ssh/known_hosts
 ```
 
-**Supported**: HostName / User / Port / IdentityFile / ProxyJump / StrictHostKeyChecking / UserKnownHostsFile / IdentitiesOnly
+**Supported**: HostName / User / Port / IdentityFile / ProxyJump / StrictHostKeyChecking / UserKnownHostsFile / IdentitiesOnly / IdentityAgent
 
 **Authentication priority**: SSH Agent > IdentityFile > (password auth during bootstrap_host)
 
@@ -363,11 +408,14 @@ The file is **optional** — when absent, all hosts use system defaults (auth=au
 [hosts.prod]
 auth = "key"           # key | password | auto (auto ≡ key-only)
 session = "standard"   # standard | persistent
+allowed_remote_paths = ["/srv/app", "/var/log/myapp"]  # optional: restrict SFTP remote scope (supports ~)
 
 [hosts."192.168.1.180"]   # IP / dotted aliases MUST be quoted, otherwise TOML parses them as nested tables
 auth = "password"
 session = "standard"
 ```
+
+> Hot-reloaded on demand: editing or fixing `hosts.toml` takes effect on the next call without restarting `termbridge-mcp`.
 
 | auth | session | Use case |
 |---|---|---|
@@ -388,11 +436,18 @@ Example: with `[hosts.prod] session = "standard"`, `open_session(host="prod", pe
 
 Host Policy = user intent. `bootstrap_host` success **does not modify** hosts.toml — it returns a `hint` suggesting the user switch manually. TermBridge never implicitly mutates host policy as a side effect of connection/auth/session operations.
 
-### CLI
+### Common CLI Commands
 
 ```bash
-termbridge policy              # list all configured hosts' policies
-termbridge policy prod         # show a single host's effective values + edit hint
+termbridge doctor                       # diagnose local setup (binaries/SSH/helper/agentd/hosts.toml/SKILL.md)
+termbridge skill install                # install or sync embedded SKILL.md to your AI client(s)
+termbridge skill status                 # check SKILL.md version alignment
+termbridge hosts                        # list SSH hosts discovered from ~/.ssh/config
+termbridge policy [host]                # show configured per-host policies
+termbridge mcp list                     # list running termbridge-mcp instances
+termbridge session list                 # list active sessions on the running MCP server
+termbridge session approve <session_id> # approve a session to skip confirm guardrails (hard-deny stays enforced)
+termbridge connect <host>               # open an interactive human admin PTY terminal
 ```
 
 > For design rationale and rejected alternatives, see [ADR-0017](docs/adr/0017-host-connection-policy.md).
@@ -457,9 +512,12 @@ TermBridge/
 │   └── termbridge-auth-helper/       # Independent credential helper (cross-platform)
 ├── agentd/                           # Remote daemon (Linux only)
 ├── gui/                              # Tauri v2 + React + xterm.js
-├── skills/termbridge/SKILL.md        # Agent Skill
+├── skills/termbridge/SKILL.md        # Agent Skill (also embedded in binary & MCP resource)
+├── packaging/npm-platform/           # npm meta + platform package builder
+├── scripts/                          # Node-free one-line installers (install.sh / install.ps1)
+├── server.json                       # Official MCP Registry manifest
 ├── examples/mcp/                     # MCP config templates
-└── docs/adr/                         # Architecture decision records
+└── docs/adr/                         # Architecture decision records (ADR-0001 ~ ADR-0020)
 ```
 
 ## Roadmap
@@ -488,7 +546,7 @@ TermBridge/
 | T17 attach/cursor boundary | 8/8 ✅ |
 | Cross-restart E2E | 5/5 ✅ |
 | T16 resize | 6/6 ✅ |
-| Unit tests | 298/298 ✅ |
+| Unit tests (`termbridge` + `agentd` + `auth-helper`) | 516/516 ✅ |
 
 ## License
 

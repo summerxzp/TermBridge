@@ -1153,10 +1153,10 @@ impl PersistentProvider {
                 .unwrap_or_else(|| {
                     format!("<exe dir>/resources/agentd/{target_triple}/termbridge-agentd")
                 });
-            let arch_note = if remote_arch != "x86_64" {
+            let arch_note = if remote_arch != "x86_64" && remote_arch != "aarch64" {
                 format!(
-                    " Note: remote host architecture is '{remote_arch}' (release packages currently \
-                     bundle linux-x86_64 by default); use standard session (persistent=false) or \
+                    " Note: remote host architecture is '{remote_arch}' (release packages bundle \
+                     linux-x86_64 and linux-aarch64); use standard session (persistent=false) or \
                      build agentd for {remote_arch}-unknown-linux-musl and place it at {}.",
                     Self::local_agentd_cache_path_for(&target_triple).display()
                 )

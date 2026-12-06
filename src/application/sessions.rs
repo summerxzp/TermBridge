@@ -1555,7 +1555,7 @@ fn policy_reason(action: &Action, status: &str) -> String {
                      TermBridge cannot auto-confirm in current mode.\n\
                      Options:\n\
                      1. Use `sudo -n` for non-interactive sudo (auto-passthrough)\n\
-                     2. Ask the user to approve unrestricted session via `termbridge session approve <session_id>`\n\
+                     2. Ask the user to approve unrestricted session via `termbridge session approve <session_id>` (or `npx -y -p @summerxzp/termbridge-mcp termbridge session approve <session_id>` if installed via npx)\n\
                      3. Execute the command manually in the target terminal"
                 )
             } else {

@@ -31,8 +31,14 @@ use std::sync::Arc;
 
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, Implementation, ServerCapabilities, ServerInfo},
-    schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt,
+    model::{
+        CallToolResult, Implementation, ListResourcesResult, PaginatedRequestParams,
+        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+        ResourceContents, ServerCapabilities, ServerInfo,
+    },
+    schemars,
+    service::RequestContext,
+    tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1106,15 +1112,60 @@ impl TermBridgeServer {
     }
 }
 
+/// 内嵌 SKILL.md（编译期打包），通过 MCP Resource `termbridge://skill` 直接暴露给客户端，
+/// 让未手动复制 SKILL.md 的客户端/Agent 也能随时读取与当前二进制版本完全一致的操作协议。
+pub const SKILL_RESOURCE_URI: &str = "termbridge://skill";
+pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../skills/termbridge/SKILL.md");
+
 #[tool_handler]
 impl ServerHandler for TermBridgeServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                "termbridge-mcp",
-                env!("CARGO_PKG_VERSION"),
-            ))
-            .with_instructions("TermBridge: Remote terminal runtime for AI agents. Discover hosts (list_hosts) and local sessions (list_sessions), bootstrap first-time SSH key auth (bootstrap_host), open standard or persistent daemon sessions (open_session, list_remote_sessions, attach_remote_session, detach_session, restart_remote_daemon), interact via raw PTY bytes (send_input, read_output, send_control, resize, get_session_timeline), recover lost standard sessions (reconnect_session), detect remote environment (detect_remote_env), and transfer or manage files via SFTP (sftp_transfer, sftp_transfer_dir, sftp_mkdir, sftp_list, sftp_remove, sftp_chmod — supported on both standard and persistent sessions). Close sessions when done (close_session).")
+        ServerInfo::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+        .with_server_info(Implementation::new(
+            "termbridge-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions("TermBridge: Remote terminal runtime for AI agents. Read the MCP resource `termbridge://skill` for the full Agent Terminal Protocol (7 rules, completion markers, disconnect/timeout/TUI handling). Discover hosts (list_hosts) and local sessions (list_sessions), bootstrap first-time SSH key auth (bootstrap_host), open standard or persistent daemon sessions (open_session, list_remote_sessions, attach_remote_session, detach_session, restart_remote_daemon), interact via raw PTY bytes (send_input, read_output, send_control, resize, get_session_timeline), recover lost standard sessions (reconnect_session), detect remote environment (detect_remote_env), and transfer or manage files via SFTP (sftp_transfer, sftp_transfer_dir, sftp_mkdir, sftp_list, sftp_remove, sftp_chmod — supported on both standard and persistent sessions). Close sessions when done (close_session).")
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let skill = Resource::new(SKILL_RESOURCE_URI, "termbridge-skill")
+            .with_title("TermBridge Agent Terminal Protocol (SKILL.md)")
+            .with_description(
+                "Operational rules, completion-marker protocol, disconnect/timeout/TUI handling, and decision table for operating remote hosts via TermBridge.",
+            )
+            .with_mime_type("text/markdown")
+            .with_size(EMBEDDED_SKILL_MD.len() as u64);
+        Ok(ListResourcesResult::with_all_items(vec![skill]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        if request.uri == SKILL_RESOURCE_URI {
+            let content = ResourceContents::TextResourceContents {
+                uri: SKILL_RESOURCE_URI.to_string(),
+                mime_type: Some("text/markdown".to_string()),
+                text: EMBEDDED_SKILL_MD.to_string(),
+                meta: None,
+            };
+            return Ok(ReadResourceResult::new(vec![content]).into());
+        }
+        Err(McpError::resource_not_found(
+            format!("unknown resource URI: {}", request.uri),
+            None,
+        ))
     }
 }
 

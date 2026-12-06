@@ -1,22 +1,30 @@
 {
   "name": "@summerxzp/termbridge-mcp",
-  "version": "0.3.0",
-  "description": "TermBridge — Remote Terminal Runtime for AI Agents (MCP)。薄主包：解析当前平台的 @summerxzp/termbridge-<os>-<arch> 平台包并启动二进制，更新/安装全走 npm registry。",
+  "version": "0.3.4",
+  "description": "TermBridge — Persistent, recoverable SSH/SFTP remote terminal runtime (MCP server & CLI) for AI agents.",
   "license": "MIT",
+  "homepage": "https://github.com/summerxzp/TermBridge#readme",
+  "bugs": {
+    "url": "https://github.com/summerxzp/TermBridge/issues"
+  },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/summerxzp/TermBridge.git"
+    "url": "git+https://github.com/summerxzp/TermBridge.git",
+    "directory": "packaging/npm-platform"
   },
   "keywords": [
     "termbridge",
     "mcp",
+    "mcp-server",
     "ssh",
-    "terminal"
+    "sftp",
+    "terminal",
+    "pty",
+    "ai-agent"
   ],
   "bin": {
-    "termbridge": "bin/termbridge.js",
     "termbridge-mcp": "bin/termbridge-mcp.js",
-    "termbridge-auth-helper": "bin/termbridge-auth-helper.js"
+    "termbridge": "bin/termbridge.js"
   },
   "files": [
     "bin",
@@ -30,8 +38,8 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "@summerxzp/termbridge-win32-x64": "0.3.0",
-    "@summerxzp/termbridge-linux-x64": "0.3.0",
-    "@summerxzp/termbridge-darwin-arm64": "0.3.0"
+    "@summerxzp/termbridge-win32-x64": "0.3.4",
+    "@summerxzp/termbridge-linux-x64": "0.3.4",
+    "@summerxzp/termbridge-darwin-arm64": "0.3.4"
   }
 }

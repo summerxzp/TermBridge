@@ -10,7 +10,7 @@ metadata:
 
 TermBridge is a persistent, recoverable terminal runtime for AI agents. It exposes a remote SSH host's shell as a PTY session you can send input to, read output from, and resume after disconnect.
 
-> **Version check**: `metadata.version` in this file is the TermBridge release this SKILL.md was packaged with. The MCP server reports its own version in the `serverInfo.version` field of the initialize handshake. If the two differ (e.g. the user updated termbridge but this skill was not re-synced from the release package), tell the user: "SKILL.md 版本落后，请从 release 包重新复制 SKILL.md 到 agent 的 skill 目录" and do not assume behaviors from newer releases.
+> **Version check**: `metadata.version` in this file is the TermBridge release this SKILL.md was packaged with. The MCP server reports its own version in the `serverInfo.version` field of the initialize handshake (and exposes the latest matching skill via MCP resource `termbridge://skill`). If the two differ, tell the user: "SKILL.md 版本落后，请运行 `termbridge skill install`（或 `npx -y -p @summerxzp/termbridge-mcp termbridge skill install`）一键同步" and do not assume behaviors from newer releases.
 
 Use it when the user wants to operate on a remote Linux host: run commands, debug services, edit files, deploy code, inspect logs.
 
@@ -27,7 +27,7 @@ Agent ──MCP/stdio──▶ termbridge-mcp (local) ──SSH──▶ remote 
                     └────────────────────────────────────────────────┘
 ```
 
-- **agentd** is TermBridge's remote runtime daemon (Linux x86_64). It ships inside every release archive / npm platform package at `resources/agentd/linux-x86_64/termbridge-agentd` and is auto-copied to a local cache, then auto-deployed to the host on first `open_session(persistent=true)`. You normally never manage it manually; if `RUNTIME_MISSING` occurs, see Key Constraints below.
+- **agentd** is TermBridge's remote runtime daemon (Linux `x86_64` & `aarch64`). It ships inside every release archive / npm platform package under `resources/agentd/linux-{x86_64,aarch64}/termbridge-agentd` and is auto-copied to a local cache, then auto-deployed to the host on first `open_session(persistent=true)`. You normally never manage it manually; if `RUNTIME_MISSING` occurs, see Key Constraints below.
 - `restart_remote_daemon(host)` redeploys + restarts the remote daemon (e.g. after a TermBridge upgrade); attached sessions on it will be lost (state → Lost).
 
 ## Core Workflow
@@ -215,7 +215,7 @@ Daemon crash = all detached sessions lost (Phase 3 does not recover). Must `open
 | Watch output (tail -f) | `send_input` + `read_output(tail_lines)` periodically; `ctrl+c` to stop |
 | vim / top / htop | no marker; use app exit keys (`:q`, `q`) or `ctrl+c` |
 | `sudo -n` (non-interactive) | Auto-passthrough: `sudo -n ls`, `sudo -n du`, `sudo -n stat` etc. execute without confirmation. Must be `sudo -n` at line start, no shell chaining (`;` `&&` `|` etc.) |
-| sudo (interactive, no `-n`) | Triggers `POLICY_NEEDS_CONFIRM`. Do NOT send password via `send_input`. Options: (1) use `sudo -n` if NOPASSWD; (2) ask user to run `termbridge session approve <session_id>` for unrestricted session; (3) execute manually in target terminal |
+| sudo (interactive, no `-n`) | Triggers `POLICY_NEEDS_CONFIRM`. Do NOT send password via `send_input`. Options: (1) use `sudo -n` if NOPASSWD; (2) ask user to run `termbridge session approve <session_id>` (or `npx -y -p @summerxzp/termbridge-mcp termbridge session approve <session_id>` if using npx) for unrestricted session; (3) execute manually in target terminal |
 | SSH disconnect mid-command | state UNKNOWN → `reconnect_session` + idempotency check |
 | Retry a side-effecting command | reconnect first, idempotency check, retry only if NOT-RUN |
 | Cross-restart resume | `list_remote_sessions` → `attach_remote_session` |

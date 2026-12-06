@@ -13,6 +13,7 @@
 //! 5. 主循环：read_raw → stdout（PTY 输出实时显示）
 //! 6. 退出（PTY EOF / 错误）：停事件线程 → disable_raw_mode → close/detach
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,6 +30,7 @@ use termbridge::domain::credential::{CredentialProvider, NoopCredentialProvider}
 use termbridge::domain::provider::{PtySize, TerminalProvider};
 use termbridge::infrastructure::credential::HelperCredentialProvider;
 use termbridge::infrastructure::persistent::PersistentProvider;
+use termbridge::transport::mcp::server::EMBEDDED_SKILL_MD;
 
 // ───────────────────────────────────────────────────────────────────────────
 // CLI 定义
@@ -82,6 +84,13 @@ enum Command {
         #[command(subcommand)]
         action: SessionAction,
     },
+    /// 安装、查看或导出内置 Agent Skill（SKILL.md）
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+    /// 一键诊断本机 TermBridge 环境（二进制/SSH/凭据/agentd/hosts.toml/IPC/SKILL.md）
+    Doctor,
     /// 向后兼容别名：`termbridge mcp-list`（请使用 `termbridge mcp list`）
     #[command(hide = true)]
     McpList,
@@ -130,11 +139,34 @@ enum SessionAction {
     },
 }
 
+#[derive(Subcommand)]
+enum SkillAction {
+    /// 一键安装或更新内置 SKILL.md 到 AI 客户端目录（自动探测已安装客户端）
+    Install {
+        /// 目标客户端：claude | codex | cursor | trae | opencode | agents | all（省略则自动探测）
+        #[arg(long)]
+        client: Option<String>,
+        /// 安装到当前项目目录（如 ./.claude/skills/termbridge/SKILL.md、./.trae/skills/...）
+        #[arg(long)]
+        project: bool,
+        /// 自定义目标目录或文件路径（与 --client 互斥）
+        #[arg(long, conflicts_with = "client")]
+        dir: Option<PathBuf>,
+    },
+    /// 检查各 AI 客户端目录中已安装的 SKILL.md 与当前二进制版本是否一致
+    Status,
+    /// 将当前二进制内嵌的 SKILL.md 原样输出到 stdout
+    Print,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // 先解析 CLI 参数，避免 --version / --help 触发更新检查与写缓存
     let cli = Cli::parse();
-    termbridge::infrastructure::update_check::check_for_updates();
+    // `skill print` 用于管道重定向输出，跳过 stderr 更新提示
+    if !matches!(cli.command, Command::Skill { action: SkillAction::Print }) {
+        termbridge::infrastructure::update_check::check_for_updates();
+    }
 
     match cli.command {
         Command::Hosts => cmd_hosts(),
@@ -154,6 +186,19 @@ async fn main() -> Result<()> {
                 instance,
             } => cmd_session_approve(&session_id, &mode, instance.as_deref()).await,
         },
+        Command::Skill { action } => match action {
+            SkillAction::Install {
+                client,
+                project,
+                dir,
+            } => cmd_skill_install(client.as_deref(), project, dir.as_deref()),
+            SkillAction::Status => cmd_skill_status(),
+            SkillAction::Print => {
+                print!("{EMBEDDED_SKILL_MD}");
+                Ok(())
+            }
+        },
+        Command::Doctor => cmd_doctor(),
         Command::McpList => cmd_mcp_list(),
         Command::SessionList { instance } => cmd_session_list(instance.as_deref()).await,
         Command::SessionApprove { session_id, instance } => {
@@ -854,6 +899,530 @@ async fn cmd_session_approve(session_id: &str, mode: &str, instance: Option<&str
         println!("  Confirm guardrails (sudo, rm -rf /tmp, etc.) are skipped for this session.");
         println!("  Hard-deny rules (rm -rf /, mkfs, dd of=/dev/) and SSH/path safety remain enforced.");
         println!("  Approval resets when the session closes.");
+    }
+    Ok(())
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// skill（内置 SKILL.md 一键安装 / 版本检测 / 导出）
+// ───────────────────────────────────────────────────────────────────────────
+
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 从 SKILL.md frontmatter 提取 `metadata.version`。
+fn parse_skill_version(content: &str) -> Option<String> {
+    let mut in_meta = false;
+    for line in content.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end == "metadata:" {
+            in_meta = true;
+            continue;
+        }
+        if in_meta {
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                break;
+            }
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("version:") {
+                let v = rest.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+struct SkillTarget {
+    label: &'static str,
+    detect_root: PathBuf,
+    skill_path: PathBuf,
+}
+
+fn known_skill_targets(project: bool) -> Result<Vec<SkillTarget>> {
+    if project {
+        let cwd = std::env::current_dir().context("cannot determine current directory")?;
+        return Ok(vec![
+            SkillTarget {
+                label: "claude (project)",
+                detect_root: cwd.join(".claude"),
+                skill_path: cwd.join(".claude/skills/termbridge/SKILL.md"),
+            },
+            SkillTarget {
+                label: "trae (project)",
+                detect_root: cwd.join(".trae"),
+                skill_path: cwd.join(".trae/skills/termbridge/SKILL.md"),
+            },
+            SkillTarget {
+                label: "codex (project)",
+                detect_root: cwd.join(".codex"),
+                skill_path: cwd.join(".codex/skills/termbridge/SKILL.md"),
+            },
+            SkillTarget {
+                label: "cursor (project)",
+                detect_root: cwd.join(".cursor"),
+                skill_path: cwd.join(".cursor/skills/termbridge/SKILL.md"),
+            },
+            SkillTarget {
+                label: "agents (project)",
+                detect_root: cwd.join(".agents"),
+                skill_path: cwd.join(".agents/skills/termbridge/SKILL.md"),
+            },
+            SkillTarget {
+                label: "opencode (project)",
+                detect_root: cwd.join(".opencode"),
+                skill_path: cwd.join(".opencode/skills/termbridge/SKILL.md"),
+            },
+        ]);
+    }
+
+    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?;
+    let opencode_root = if cfg!(windows) {
+        dirs::config_dir()
+            .unwrap_or_else(|| home.join(".config"))
+            .join("opencode")
+    } else {
+        home.join(".config/opencode")
+    };
+
+    let mut targets = vec![
+        SkillTarget {
+            label: "claude",
+            detect_root: home.join(".claude"),
+            skill_path: home.join(".claude/skills/termbridge/SKILL.md"),
+        },
+        SkillTarget {
+            label: "codex",
+            detect_root: home.join(".codex"),
+            skill_path: home.join(".codex/skills/termbridge/SKILL.md"),
+        },
+        SkillTarget {
+            label: "agents",
+            detect_root: home.join(".agents"),
+            skill_path: home.join(".agents/skills/termbridge/SKILL.md"),
+        },
+        SkillTarget {
+            label: "cursor",
+            detect_root: home.join(".cursor"),
+            skill_path: home.join(".cursor/skills/termbridge/SKILL.md"),
+        },
+        SkillTarget {
+            label: "opencode",
+            detect_root: opencode_root.clone(),
+            skill_path: opencode_root.join("skills/termbridge/SKILL.md"),
+        },
+        SkillTarget {
+            label: "trae",
+            detect_root: home.join(".trae"),
+            skill_path: home.join(".trae/skills/termbridge/SKILL.md"),
+        },
+    ];
+    if let Ok(cwd) = std::env::current_dir() {
+        let project_trae = cwd.join(".trae");
+        if project_trae.is_dir() {
+            targets.push(SkillTarget {
+                label: "trae (project)",
+                detect_root: project_trae.clone(),
+                skill_path: project_trae.join("skills/termbridge/SKILL.md"),
+            });
+        }
+    }
+    Ok(targets)
+}
+
+fn write_skill_atomic(dest: &Path) -> Result<String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let existing = std::fs::read_to_string(dest).ok();
+    if existing.as_deref() == Some(EMBEDDED_SKILL_MD) {
+        return Ok(format!("up to date (v{CURRENT_VERSION})"));
+    }
+    let status = match existing.as_deref().and_then(parse_skill_version) {
+        Some(old) if old != CURRENT_VERSION => format!("updated v{old} -> v{CURRENT_VERSION}"),
+        Some(_) => format!("refreshed (v{CURRENT_VERSION})"),
+        None => format!("installed (v{CURRENT_VERSION})"),
+    };
+
+    let tmp = dest.with_file_name(format!(".SKILL.md.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, EMBEDDED_SKILL_MD)
+        .with_context(|| format!("failed to write temporary file {}", tmp.display()))?;
+    if std::fs::rename(&tmp, dest).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(dest, EMBEDDED_SKILL_MD)
+            .with_context(|| format!("failed to write {}", dest.display()))?;
+    }
+    Ok(status)
+}
+
+fn cmd_skill_install(
+    client: Option<&str>,
+    project: bool,
+    custom_dir: Option<&Path>,
+) -> Result<()> {
+    if let Some(dir) = custom_dir {
+        let dest = if dir
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            dir.to_path_buf()
+        } else {
+            dir.join("SKILL.md")
+        };
+        let status = write_skill_atomic(&dest)?;
+        println!("✓ [custom] {} — {}", dest.display(), status);
+        return Ok(());
+    }
+
+    let targets = known_skill_targets(project)?;
+    let selected: Vec<&SkillTarget> = match client {
+        Some(c) if c.eq_ignore_ascii_case("all") => targets.iter().collect(),
+        Some(c) => {
+            let needle = c.to_ascii_lowercase();
+            let matched: Vec<&SkillTarget> = targets
+                .iter()
+                .filter(|t| t.label == needle || t.label.starts_with(&format!("{needle} ")))
+                .collect();
+            if matched.is_empty() {
+                anyhow::bail!(
+                    "unknown client '{c}'; supported: claude, codex, cursor, trae, opencode, agents, all (or use --dir <path>)"
+                );
+            }
+            matched
+        }
+        None => {
+            let detected: Vec<&SkillTarget> = targets
+                .iter()
+                .filter(|t| t.detect_root.is_dir() || t.skill_path.is_file())
+                .collect();
+            if detected.is_empty() {
+                // 未探测到任何客户端目录时，默认装到 Claude/通用路径并给提示
+                targets.iter().take(1).collect()
+            } else {
+                detected
+            }
+        }
+    };
+
+    for t in &selected {
+        let status = write_skill_atomic(&t.skill_path)?;
+        println!("✓ [{}] {} — {}", t.label, t.skill_path.display(), status);
+    }
+
+    if client.is_none() && selected.len() == 1 && !selected[0].detect_root.is_dir() {
+        println!(
+            "hint: use `--client <claude|codex|cursor|trae|opencode|agents|all>` or `--dir <path>` to target other clients."
+        );
+    }
+    Ok(())
+}
+
+fn cmd_skill_status() -> Result<()> {
+    let embedded_ver = parse_skill_version(EMBEDDED_SKILL_MD).unwrap_or_else(|| CURRENT_VERSION.into());
+    println!("TermBridge binary: v{CURRENT_VERSION} (embedded SKILL.md: v{embedded_ver})");
+    println!("{:-<72}", "");
+
+    let mut targets = known_skill_targets(false)?;
+    if let Ok(proj) = known_skill_targets(true) {
+        for p in proj {
+            if !targets.iter().any(|t| t.skill_path == p.skill_path) {
+                targets.push(p);
+            }
+        }
+    }
+
+    let mut installed_count = 0usize;
+    let mut outdated_count = 0usize;
+    for t in &targets {
+        if !t.skill_path.is_file() {
+            continue;
+        }
+        installed_count += 1;
+        let content = std::fs::read_to_string(&t.skill_path).unwrap_or_default();
+        let ver = parse_skill_version(&content).unwrap_or_else(|| "unknown".into());
+        if ver == embedded_ver {
+            println!("✓ {:<18} v{:<8} {}", t.label, ver, t.skill_path.display());
+        } else {
+            outdated_count += 1;
+            println!(
+                "! {:<18} v{:<8} {} (outdated, binary is v{embedded_ver})",
+                t.label,
+                ver,
+                t.skill_path.display()
+            );
+        }
+    }
+
+    if installed_count == 0 {
+        println!("(no installed SKILL.md found in standard client directories)");
+        println!("hint: run `termbridge skill install` to install it automatically.");
+    } else if outdated_count > 0 {
+        println!("\nhint: run `termbridge skill install` to sync outdated SKILL.md files.");
+    }
+    Ok(())
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// doctor（本机环境一键自检）
+// ───────────────────────────────────────────────────────────────────────────
+
+fn find_sibling_bin(exe: &Path, name: &str) -> Option<PathBuf> {
+    let fname = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    if let Some(dir) = exe.parent() {
+        let p = dir.join(&fname);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(exe) {
+        if let Some(dir) = canon.parent() {
+            let p = dir.join(&fname);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn find_in_path(cmd: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(cmd);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn cmd_doctor() -> Result<()> {
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+
+    println!("TermBridge Doctor — v{CURRENT_VERSION}");
+    println!("{:-<72}", "");
+
+    // 1. 当前二进制路径
+    let exe = std::env::current_exe().ok();
+    match &exe {
+        Some(p) => {
+            let canon = std::fs::canonicalize(p).ok();
+            if let Some(ref c) = canon {
+                if c != p {
+                    println!("✓ binary           {} -> {}", p.display(), c.display());
+                } else {
+                    println!("✓ binary           {}", p.display());
+                }
+            } else {
+                println!("✓ binary           {}", p.display());
+            }
+        }
+        None => {
+            errors += 1;
+            println!("✗ binary           cannot determine current_exe()");
+        }
+    }
+
+    // 2. termbridge-mcp 同目录检查
+    if let Some(ref p) = exe {
+        match find_sibling_bin(p, "termbridge-mcp") {
+            Some(mcp) => println!("✓ termbridge-mcp   {}", mcp.display()),
+            None => {
+                errors += 1;
+                println!("✗ termbridge-mcp   not found next to termbridge binary");
+            }
+        }
+    }
+
+    // 3. termbridge-auth-helper & 凭据弹窗通道
+    let helper_env = std::env::var("TERMBRIDGE_AUTH_HELPER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let helper_path = helper_env
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| exe.as_deref().and_then(|p| find_sibling_bin(p, "termbridge-auth-helper")));
+    match helper_path {
+        Some(h) => println!("✓ auth-helper      {}", h.display()),
+        None => {
+            warnings += 1;
+            println!(
+                "! auth-helper      not found (bootstrap_host / auth=password will fail; \
+                 place termbridge-auth-helper next to termbridge-mcp)"
+            );
+        }
+    }
+    #[cfg(windows)]
+    println!("✓ prompt channel   Windows CredUI (or TERMBRIDGE_ASKPASS if set)");
+    #[cfg(target_os = "macos")]
+    println!("✓ prompt channel   macOS osascript (or TERMBRIDGE_ASKPASS if set)");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let askpass = std::env::var("TERMBRIDGE_ASKPASS")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let gui_tool = ["zenity", "kdialog", "yad"]
+            .into_iter()
+            .find(|t| find_in_path(t).is_some());
+        if let Some(ap) = askpass {
+            println!("✓ prompt channel   TERMBRIDGE_ASKPASS={ap}");
+        } else if let Some(tool) = gui_tool {
+            println!("✓ prompt channel   {tool} (GUI) + /dev/tty fallback");
+        } else {
+            warnings += 1;
+            println!(
+                "! prompt channel   no zenity/kdialog/yad on PATH (headless /dev/tty only; \
+                 install zenity for desktop GUI password prompts)"
+            );
+        }
+    }
+
+    // 4. agentd（persistent=true 可选依赖）
+    let mut found_agentd: Vec<String> = Vec::new();
+    for target in ["linux-x86_64", "linux-aarch64"] {
+        let rel = PathBuf::from("resources/agentd")
+            .join(target)
+            .join("termbridge-agentd");
+        let bundled = exe.as_deref().and_then(|p| {
+            p.parent()
+                .map(|d| d.join(&rel))
+                .filter(|c| c.is_file())
+                .or_else(|| {
+                    std::fs::canonicalize(p)
+                        .ok()
+                        .and_then(|c| c.parent().map(|d| d.join(&rel)))
+                        .filter(|c| c.is_file())
+                })
+        });
+        if bundled.is_some() {
+            found_agentd.push(format!("{target} (bundled)"));
+        }
+    }
+    if found_agentd.is_empty() {
+        warnings += 1;
+        println!(
+            "! agentd           not bundled (persistent=true unavailable; standard sessions work)"
+        );
+    } else {
+        println!("✓ agentd           {}", found_agentd.join(", "));
+    }
+
+    // 5. OpenSSH + ~/.ssh/config
+    match std::process::Command::new("ssh").arg("-V").output() {
+        Ok(out) => {
+            let ver = String::from_utf8_lossy(&out.stderr);
+            let first = ver
+                .lines()
+                .next()
+                .or_else(|| std::str::from_utf8(&out.stdout).ok().and_then(|s| s.lines().next()))
+                .unwrap_or("unknown")
+                .trim();
+            println!("✓ openssh          {first}");
+        }
+        Err(e) => {
+            errors += 1;
+            println!("✗ openssh          `ssh` not found in PATH ({e})");
+        }
+    }
+    let hosts = HostManager::new().list_hosts();
+    let ssh_cfg = dirs::home_dir().map(|h| h.join(".ssh/config"));
+    if hosts.is_empty() {
+        warnings += 1;
+        println!(
+            "! ssh config       0 hosts discovered ({})",
+            ssh_cfg
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.ssh/config".into())
+        );
+    } else {
+        println!(
+            "✓ ssh config       {} host(s) discovered",
+            hosts.len()
+        );
+    }
+
+    // 6. hosts.toml（HostPolicyResolver）
+    let policy_path = default_config_path();
+    let resolver = HostPolicyResolver::load_from(&policy_path);
+    if resolver.is_corrupt() {
+        errors += 1;
+        println!(
+            "✗ host policy      CORRUPT (fail-closed: SFTP denied!) — fix {}",
+            policy_path.display()
+        );
+    } else if !policy_path.is_file() {
+        println!(
+            "✓ host policy      default (no {} — auth=auto, session=standard)",
+            policy_path.display()
+        );
+    } else {
+        println!(
+            "✓ host policy      {} host(s) configured ({})",
+            resolver.list_configured_hosts().len(),
+            policy_path.display()
+        );
+    }
+
+    // 7. Control IPC & 运行中的 MCP 实例
+    let instances = termbridge::transport::control::InstanceRegistry::list_instances();
+    println!(
+        "✓ control ipc      {} live termbridge-mcp instance(s)",
+        instances.len()
+    );
+
+    // 8. SKILL.md 同步状态
+    let embedded_ver = parse_skill_version(EMBEDDED_SKILL_MD).unwrap_or_else(|| CURRENT_VERSION.into());
+    let mut skill_found = 0usize;
+    let mut skill_stale = 0usize;
+    if let Ok(mut targets) = known_skill_targets(false) {
+        if let Ok(proj) = known_skill_targets(true) {
+            for p in proj {
+                if !targets.iter().any(|t| t.skill_path == p.skill_path) {
+                    targets.push(p);
+                }
+            }
+        }
+        for t in targets {
+            if t.skill_path.is_file() {
+                skill_found += 1;
+                let content = std::fs::read_to_string(&t.skill_path).unwrap_or_default();
+                if parse_skill_version(&content).as_deref() != Some(embedded_ver.as_str()) {
+                    skill_stale += 1;
+                }
+            }
+        }
+    }
+    if skill_found == 0 {
+        warnings += 1;
+        println!("! SKILL.md         not installed (run `termbridge skill install`)");
+    } else if skill_stale > 0 {
+        warnings += 1;
+        println!(
+            "! SKILL.md         {skill_stale}/{skill_found} outdated vs v{embedded_ver} (run `termbridge skill install`)"
+        );
+    } else {
+        println!("✓ SKILL.md         {skill_found} installation(s) synced with v{embedded_ver}");
+    }
+
+    println!("{:-<72}", "");
+    if errors > 0 {
+        anyhow::bail!("doctor found {errors} error(s) and {warnings} warning(s)");
+    } else if warnings > 0 {
+        println!("OK with {warnings} warning(s).");
+    } else {
+        println!("All checks passed.");
     }
     Ok(())
 }

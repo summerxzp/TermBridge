@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.summerxzp/termbridge",
+  "title": "TermBridge",
+  "description": "Persistent, recoverable SSH and SFTP remote terminal runtime for AI coding agents.",
+  "version": "0.3.4",
+  "repository": {
+    "url": "https://github.com/summerxzp/TermBridge",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/summerxzp/TermBridge#readme",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@summerxzp/termbridge-mcp",
+      "version": "0.3.4",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

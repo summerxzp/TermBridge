@@ -1,21 +1,16 @@
 // build-platform-packages.mjs
 //
-// 从 release staging 目录生成 3 个平台包（@summerxzp/termbridge-<os>-<arch>）并同步主包版本。
+// 从 release staging 目录生成各平台子包（@summerxzp/termbridge-<os>-<arch>）并同步主包版本。
 // 每个平台包内是「完整 release 目录」（trio 二进制 + resources/agentd + SKILL.md + 配置），
-// 保证 exe 同目录布局与 Rust 侧 current_exe()/相对路径语义，与 esbuild 式"单二进制拆包"不同。
-// 命名：主包 @summerxzp/termbridge-mcp + 平台包 @summerxzp/termbridge-<os>-<arch>
-// （esbuild 同款模式；scope 绑定发布者身份，规避无 scope 新包名的 spam 风控）。
+// 保证 exe 同目录布局与 Rust 侧 current_exe()/相对路径语义。
 //
 // 用法：
 //   node scripts/build-platform-packages.mjs \
-//     --version 0.3.0 \
-//     --os-arch win32-x64 --staging ./staging/termbridge-windows-x86_64 \
-//     [--os-arch linux-x64 --staging ./staging/termbridge-linux-x86_64] \
-//     [--os-arch darwin-arm64 --staging ./staging/termbridge-macos-arm64] \
+//     --version 0.3.4 \
+//     --os-arch win32-x64 --staging ./staging/win32-x64 \
+//     --os-arch linux-x64 --staging ./staging/linux-x64 \
+//     --os-arch darwin-arm64 --staging ./staging/darwin-arm64 \
 //     [--main ../package.json] [--out ./generated]
-//
-// 生成产物：./generated/termbridge-<os-arch>/（完整目录 + package.json）
-// 并更新主包 package.json 的 optionalDependencies 与版本。
 
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -25,8 +20,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MAIN = path.resolve(HERE, '..', 'package.json');
 const DEFAULT_OUT = path.resolve(HERE, '..', 'generated');
 
-// npm scope（发布者身份；平台包与主包共用）
 const SCOPE = '@summerxzp';
+const REPO_URL = 'git+https://github.com/summerxzp/TermBridge.git';
+const HOMEPAGE = 'https://github.com/summerxzp/TermBridge#readme';
+const BUGS_URL = 'https://github.com/summerxzp/TermBridge/issues';
 
 const PLATFORM_META = {
   'win32-x64': { os: ['win32'], cpu: ['x64'] },
@@ -75,51 +72,63 @@ for (const { key, staging } of args.platforms) {
   }
   const destDir = path.join(args.outDir, `termbridge-${key}`);
   rmSync(destDir, { recursive: true, force: true });
-  // 复制完整 release 目录内容
   cpSync(staging, destDir, { recursive: true });
 
-  // bin 字段（P0，esbuild 同款做法）：npm pack 会把「未列入 bin 的文件」mode 归一化为
-  // 0644，只有 bin 条目保留/强制 0755。缺 bin 会导致 Linux/macOS 平台包发布出去的二进制
-  // 无执行位，launcher spawnSync 直接 EACCES（Windows 不受影响，故 CI 上难察觉）。
-  // bin key 用无扩展名命令名（npm 据此建 node_modules/.bin shim）。
-  // 注意：npm 不允许 bin value 带 .exe 后缀（"script name *.exe was invalid and
-  // removed"，v0.3.1 实测），Windows 包必须生成无扩展名的 Node shim 脚本转发到
-  // 同目录 .exe —— shim 本身在 bin 列表中即可保住 .exe 的执行语义（Windows
-  // 不看执行位，spawnSync 直接跑 .exe）。
-  const BIN_CMDS = ['termbridge', 'termbridge-mcp', 'termbridge-auth-helper']; // 与 launcher.js BIN_NAMES 对齐
+  // bin 字段说明：
+  // - Unix 平台包保留 trio 的 bin 条目，确保 npm pack 对三个二进制均保留 0755 可执行位
+  //   （npm 只会把顶层主包的 bin 链入全局 PATH，平台子包作为 optionalDependency 不会污染用户 PATH）。
+  // - Windows 平台包仅对用户入口 termbridge / termbridge-mcp 生成无扩展名 shim（npm 禁止 bin 值含 .exe）；
+  //   termbridge-auth-helper.exe 由 termbridge-mcp.exe 同目录直接启动，Windows 无需可执行位或 shim。
+  const UNIX_BINS = ['termbridge', 'termbridge-mcp', 'termbridge-auth-helper'];
+  const WIN_BINS = ['termbridge', 'termbridge-mcp'];
+  const isWin = key.startsWith('win32-');
   const binEntries = {};
-  for (const cmd of BIN_CMDS) {
-    if (existsSync(path.join(destDir, cmd))) {
-      // Unix staging：无扩展名二进制，直接作为 bin target
-      binEntries[cmd] = `./${cmd}`;
-    } else if (existsSync(path.join(destDir, `${cmd}.exe`))) {
-      // Windows staging：生成无扩展名 shim（CJS，spawnSync 同目录 .exe，
-      // 透传 stdio / 退出码 / 信号语义），bin 指向 shim
-      const shim = `#!/usr/bin/env node\n// npm bin 不允许 .exe 值：异步 shim 转发到同目录 ${cmd}.exe\nconst { spawn } = require('child_process');\nconst path = require('path');\nconst exe = path.join(__dirname, '${cmd}.exe');\nconst child = spawn(exe, process.argv.slice(2), { stdio: 'inherit' });\nprocess.on('SIGINT', () => { ${cmd === 'termbridge' ? '' : "try { child.kill('SIGINT'); } catch (_) {}"} });\nprocess.on('SIGTERM', () => { try { child.kill('SIGTERM'); } catch (_) {} });\nchild.on('error', (e) => { console.error('${cmd}.exe 启动失败:', e.message); process.exit(1); });\nchild.on('exit', (code) => { process.exit(code === null ? 1 : code); });\n`;
-      writeFileSync(path.join(destDir, cmd), shim);
-      binEntries[cmd] = `./${cmd}`;
+
+  if (!isWin) {
+    for (const cmd of UNIX_BINS) {
+      if (existsSync(path.join(destDir, cmd))) {
+        binEntries[cmd] = `./${cmd}`;
+      }
+    }
+  } else {
+    for (const cmd of WIN_BINS) {
+      if (existsSync(path.join(destDir, `${cmd}.exe`))) {
+        const shim = `#!/usr/bin/env node\n// Windows shim for ${cmd}.exe\nconst { spawn } = require('child_process');\nconst path = require('path');\nconst exe = path.join(__dirname, '${cmd}.exe');\nconst child = spawn(exe, process.argv.slice(2), { stdio: 'inherit', env: { ...process.env, TERMBRIDGE_INSTALL_METHOD: 'npm' } });\nprocess.on('SIGINT', () => { ${cmd === 'termbridge' ? '' : "try { child.kill('SIGINT'); } catch (_) {}"} });\nprocess.on('SIGTERM', () => { try { child.kill('SIGTERM'); } catch (_) {} });\nchild.on('error', (e) => { console.error('${cmd}.exe failed to start:', e.message); process.exit(1); });\nchild.on('exit', (code) => { process.exit(code === null ? 1 : code); });\n`;
+        writeFileSync(path.join(destDir, cmd), shim);
+        binEntries[cmd] = `./${cmd}`;
+      }
     }
   }
+
   if (Object.keys(binEntries).length === 0) {
-    console.error(`staging 目录中未找到任何入口二进制（${BIN_CMDS.join(' / ')}）：${staging}`);
+    console.error(`staging 目录中未找到任何入口二进制：${staging}`);
     process.exit(2);
   }
 
+  const pkgName = `${SCOPE}/termbridge-${key}`;
+  const platformReadme = `# ${pkgName}\n\nPlatform-specific binary package for [\`@summerxzp/termbridge-mcp\`](https://www.npmjs.com/package/@summerxzp/termbridge-mcp) (${key}).\n\nDo not install this package directly — install the main package instead:\n\n\`\`\`bash\nnpm install -g @summerxzp/termbridge-mcp\n# or\nnpx -y @summerxzp/termbridge-mcp@latest\n\`\`\`\n\nDocumentation: ${HOMEPAGE}\n`;
+  writeFileSync(path.join(destDir, 'README.md'), platformReadme);
+
   const pkg = {
-    name: `${SCOPE}/termbridge-${key}`,
+    name: pkgName,
     version: args.version,
-    description: `TermBridge runtime for ${key} (完整 release 目录，含 trio 二进制 / resources/agentd / SKILL.md)`,
+    description: `TermBridge native runtime binaries for ${key} (internal platform package for @summerxzp/termbridge-mcp)`,
     license: 'MIT',
-    // OIDC trusted publishing 的 provenance 校验硬性要求 repository.url
-    // 与 GitHub 仓库一致；且必须用 git+https://...git 完整格式——纯 https
-    // 会被 npm 当 shorthand 解析成相对路径（v0.3.1 第三次实测：
-    // git ls-remote ssh://git@github.com/packaging/npm-platform.git）
-    repository: { type: 'git', url: 'git+https://github.com/summerxzp/TermBridge.git' },
+    homepage: HOMEPAGE,
+    bugs: { url: BUGS_URL },
+    repository: { type: 'git', url: REPO_URL },
     os: meta.os,
     cpu: meta.cpu,
+    engines: { node: '>=18' },
     bin: binEntries,
-    files: ['*'],
-    // scope 包默认 restricted，必须显式 public（OIDC/CI 发布同样生效）
+    files: [
+      'termbridge*',
+      'resources/**',
+      'SKILL.md',
+      'mcp-config.json',
+      'README.txt',
+      'README.md',
+    ],
     publishConfig: { access: 'public' },
   };
   writeFileSync(path.join(destDir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
@@ -130,7 +139,8 @@ for (const { key, staging } of args.platforms) {
 const mainPkgPath = args.main;
 const mainPkg = JSON.parse(readFileSync(mainPkgPath, 'utf8'));
 mainPkg.version = args.version;
-for (const key of Object.keys(PLATFORM_META)) {
+mainPkg.optionalDependencies = mainPkg.optionalDependencies || {};
+for (const { key } of args.platforms) {
   mainPkg.optionalDependencies[`${SCOPE}/termbridge-${key}`] = args.version;
 }
 writeFileSync(mainPkgPath, JSON.stringify(mainPkg, null, 2) + '\n');

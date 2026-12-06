@@ -122,9 +122,9 @@ ConPTY（Windows Terminal 时代 API）在 Win10 1809+ 可用，与基线兼容�
 
 ### 2.5 macOS：维持 arm64-only，显式锚定 deployment target
 
-- **不做 Universal Binary**：Intel Mac 用户走 Rosetta 2（README 已声明）；
+- **不做 Universal Binary**：Intel Mac 无法运行 arm64 二进制（Rosetta 2 仅支持 Apple Silicon 运行 x86_64），暂不发布 Intel Mac 预构建包（需自行从源码编译）；
   Universal 会使所有可执行物双架构化（体积近乎翻倍），而 Intel Mac 占
-  比持续萎缩，收益不抵复杂度。有真实需求再评估（lipo 标准路线可后补）
+  比持续萎缩，收益不抵复杂度。有真实需求再评估（x86_64-apple-darwin 或 lipo 标准路线可后补）
 - **显式设置 `MACOSX_DEPLOYMENT_TARGET=11.0`**：当前 Rust target 默认即
   11.0（产物 Mach-O 实测 minos=11.0），但显式写入 CI 是防未来漂移的
   保险——runner 升级 / 依赖变化不会无声抬高基线

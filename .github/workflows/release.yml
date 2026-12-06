@@ -2,18 +2,20 @@ name: Release
 
 # 触发：推送 v* tag 时构建 release 资产并上传到 GitHub Release
 #
-# 发布矩阵（3 个主控包 + 1 个内嵌 runtime 组件，ADR-0020 二进制兼容性基线）：
-#   windows-x86_64  (windows-latest,  MSVC + 静态 CRT，Win10+)
-#   linux-x86_64    (ubuntu-latest,   musl 静态，任意现代 x86_64 Linux)
-#   macos-arm64     (macos-latest,    Apple Silicon 原生，deployment target 11.0)
+# 发布矩阵（3 个主控包 + 2 个内嵌远端 agentd，ADR-0020 二进制兼容性基线）：
+#   windows-x86_64  (windows-latest,  MSVC + 静态 CRT，Win10+，主力验证)
+#   linux-x86_64    (ubuntu-latest,   musl 静态，任意现代 x86_64 Linux，主力验证)
+#   macos-arm64     (macos-latest,    Apple Silicon 原生，deployment target 11.0，CI 构建/社区验证)
 #
-# agentd (Linux x86_64 远端 daemon) 单独构建一次，嵌入所有主控包的
-# resources/agentd/linux-x86_64/，由 open_session(persistent=true) 自动部署到远端，
-# 用户无需单独下载（参考 docs/internal/打包建议.md §推荐模型）
+# 主控矩阵与 npm 平台包（win32-x64 / linux-x64 / darwin-arm64）严格 1:1 对齐；
+# Linux ARM64 主控暂不单独维护（主流开发机以 x64 / Apple Silicon 为主，需要可从源码构建）。
+#
+# agentd (Linux x86_64 + aarch64 远端 daemon) 构建并跑完单测后嵌入所有主控包的
+# resources/agentd/linux-{x86_64,aarch64}/，由 open_session(persistent=true) 自动按远端架构部署，
+# 用户无需单独下载。
 #
 # 打包格式：Windows .zip，其他 .tar.gz；每个 archive 配 .sha256
-# macOS Intel (x86_64) 暂不发布：Intel Mac 用户可通过 Rosetta 2 运行 arm64 包
-# 的主控端（agentd 只跑远端 Linux，不影响）
+# macOS Intel (x86_64) 暂不发布（Intel Mac 无法运行 arm64 二进制，如需使用请从源码构建）
 
 on:
   push:
@@ -34,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Verify tag matches Cargo.toml and SKILL.md
+      - name: Verify tag matches Cargo.toml, SKILL.md, and server.json
         shell: bash
         run: |
           set -euo pipefail
@@ -57,22 +59,44 @@ jobs:
             echo "::error::版本不一致：tag ${GITHUB_REF_NAME} → ${VERSION}，但 skills/termbridge/SKILL.md metadata.version = ${SKILL_VERSION}。请对齐版本后重新打 tag。"
             exit 1
           fi
-          echo "版本一致：tag=${GITHUB_REF_NAME}, Cargo.toml=${CARGO_VERSION}, SKILL.md=${SKILL_VERSION}"
+          if [ -f server.json ]; then
+            python3 - "$VERSION" <<'PY'
+          import json, sys
+          expected = sys.argv[1]
+          data = json.load(open("server.json", encoding="utf-8"))
+          if data.get("version") != expected:
+              sys.exit(f"::error::server.json version ({data.get('version')}) != tag ({expected})")
+          for pkg in data.get("packages", []):
+              if pkg.get("version") != expected:
+                  sys.exit(f"::error::server.json package {pkg.get('identifier')} version ({pkg.get('version')}) != tag ({expected})")
+          PY
+          fi
+          echo "版本一致：tag=${GITHUB_REF_NAME}, Cargo.toml=${CARGO_VERSION}, SKILL.md=${SKILL_VERSION}, server.json=${VERSION}"
 
-  # agentd 是 Linux-only 远端 daemon（依赖 nix crate），只能在 Linux runner 上构建
-  # 构建一次后作为 artifact 分发给 3 个主控 build job 嵌入
+  # agentd 是 Linux-only 远端 daemon（依赖 nix crate），构建 x86_64 + aarch64 双架构 musl 静态二进制
+  # 构建一次后作为 artifact 分发给所有主控 build job 嵌入 resources/agentd/linux-{x86_64,aarch64}/
   # ADR-0020：agentd 用 musl 静态——部署目标是任意发行版的远端服务器，
   # 不能赌目标机 glibc（v0.3.3 实测 GLIBC_2.39 要求导致 Ubuntu 22.04/RHEL 9 全挂）
   build-agentd:
-    name: Build agentd (Linux x86_64 musl)
-    runs-on: ubuntu-latest
+    name: Build agentd (${{ matrix.arch }} musl)
+    runs-on: ${{ matrix.runner }}
     needs: check-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - arch: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: ${{ matrix.target }}
 
       - name: Install musl toolchain
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -80,14 +104,17 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-agentd
+          shared-key: release-agentd-${{ matrix.arch }}
+
+      - name: Test agentd (musl)
+        run: cargo test --target ${{ matrix.target }} -p termbridge-agentd
 
       - name: Build agentd (musl static)
-        run: cargo build --release --target x86_64-unknown-linux-musl -p termbridge-agentd
+        run: cargo build --release --target ${{ matrix.target }} -p termbridge-agentd
 
       - name: Verify static linkage
         run: |
-          f=target/x86_64-unknown-linux-musl/release/termbridge-agentd
+          f="target/${{ matrix.target }}/release/termbridge-agentd"
           file "$f" | grep -q "statically linked\|static-pie"
           n_glibc=$(objdump -T "$f" 2>/dev/null | grep -c GLIBC || true)
           [ "$n_glibc" -eq 0 ] || { echo "::error::agentd 含 $n_glibc 个 GLIBC 引用"; exit 1; }
@@ -97,8 +124,8 @@ jobs:
       - name: Upload agentd artifact
         uses: actions/upload-artifact@v5
         with:
-          name: agentd-linux-x86_64
-          path: target/x86_64-unknown-linux-musl/release/termbridge-agentd
+          name: agentd-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/termbridge-agentd
 
   build:
     name: Build (${{ matrix.asset }})
@@ -149,11 +176,17 @@ jobs:
         with:
           shared-key: release
 
-      - name: Download agentd artifact
+      - name: Download agentd artifacts (x86_64)
         uses: actions/download-artifact@v5
         with:
           name: agentd-linux-x86_64
-          path: agentd-artifact
+          path: agentd-artifact/linux-x86_64
+
+      - name: Download agentd artifacts (aarch64)
+        uses: actions/download-artifact@v5
+        with:
+          name: agentd-linux-aarch64
+          path: agentd-artifact/linux-aarch64
 
       - name: Build main binaries
         run: cargo build --release --target ${{ matrix.target }} --bin termbridge-mcp --bin termbridge
@@ -216,9 +249,11 @@ jobs:
           Copy-Item "packaging/mcp-config.json" "$dir/"
           Copy-Item "skills/termbridge/SKILL.md" "$dir/"
           Copy-Item "packaging/README.txt" "$dir/"
-          # 嵌入 agentd（Linux 远端 runtime 组件，由 open_session(persistent=true) 自动部署）
+          # 嵌入 agentd（Linux x86_64 + aarch64 远端 runtime，由 open_session(persistent=true) 按远端架构自动部署）
           New-Item -ItemType Directory -Path "$dir/resources/agentd/linux-x86_64" -Force | Out-Null
-          Copy-Item "agentd-artifact/termbridge-agentd" "$dir/resources/agentd/linux-x86_64/"
+          New-Item -ItemType Directory -Path "$dir/resources/agentd/linux-aarch64" -Force | Out-Null
+          Copy-Item "agentd-artifact/linux-x86_64/termbridge-agentd" "$dir/resources/agentd/linux-x86_64/"
+          Copy-Item "agentd-artifact/linux-aarch64/termbridge-agentd" "$dir/resources/agentd/linux-aarch64/"
           # 扁平归档：Windows zip 与 Unix tar 层级一致，解压即得全部文件
           Compress-Archive -Path "$dir/*" -DestinationPath "$dir.zip"
           $hash = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower()
@@ -237,12 +272,17 @@ jobs:
           cp "packaging/mcp-config.json" "$dir/"
           cp "skills/termbridge/SKILL.md" "$dir/"
           cp "packaging/README.txt" "$dir/"
-          # 嵌入 agentd（Linux 远端 runtime 组件，由 open_session(persistent=true) 自动部署）
-          mkdir -p "$dir/resources/agentd/linux-x86_64"
-          cp "agentd-artifact/termbridge-agentd" "$dir/resources/agentd/linux-x86_64/"
+          # 嵌入 agentd（Linux x86_64 + aarch64 远端 runtime，由 open_session(persistent=true) 按远端架构自动部署）
+          mkdir -p "$dir/resources/agentd/linux-x86_64" "$dir/resources/agentd/linux-aarch64"
+          cp "agentd-artifact/linux-x86_64/termbridge-agentd" "$dir/resources/agentd/linux-x86_64/"
+          cp "agentd-artifact/linux-aarch64/termbridge-agentd" "$dir/resources/agentd/linux-aarch64/"
           # 扁平归档（-C "$dir" .）：与 Windows zip 解压层级一致，解压即得全部文件
           tar czf "$dir.tar.gz" -C "$dir" .
-          shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          else
+            shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          fi
 
       - uses: actions/upload-artifact@v5
         with:

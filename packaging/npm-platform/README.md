@@ -1,15 +1,52 @@
-# @summerxzp/termbridge-mcp（平台包方案，长期主渠道）
+# @summerxzp/termbridge-mcp
 
-Rust 二进制通过 npm **平台包**分发（借鉴 esbuild / Biome / SWC 的主包 + 平台包模式）：
+**TermBridge** — Persistent, recoverable SSH & SFTP remote terminal runtime (MCP server + CLI) for AI coding agents.
 
-- 主包 `@summerxzp/termbridge-mcp`：薄启动器，仅解析本机平台包并启动二进制（零网络/零下载）。
-- 平台包 `@summerxzp/termbridge-win32-x64|linux-x64|darwin-arm64`：每个包内含**完整 release
-  目录**（trio 二进制同目录 + `resources/agentd` + `SKILL.md` + 配置），
-  保证 `current_exe()`（helper 同目录）与 agentd/LOCALAPPDATA 布局语义不受影响。
-- 安装/更新全走 npm registry（可配 npmmirror/内网源）；`npx -y @summerxzp/termbridge-mcp@latest`
-  每次启动解析最新版。
+- **SSH-first & secure**: uses your `~/.ssh/config`, SSH Agent / `IdentityFile`, strict `known_hosts` checking, and out-of-band native credential dialogs (`bootstrap_host` never puts passwords in LLM context).
+- **Real PTY terminal semantics**: byte stream + monotonic cursor + `wait_for` + `strip_ansi` + interactive TUI support.
+- **SFTP & Persistent daemon**: atomic file/directory transfers + optional remote `termbridge-agentd` (Linux `x86_64` & `aarch64`) that survives MCP restarts.
+- **Built-in Agent Skill & Diagnostics**: `termbridge skill install` syncs `SKILL.md` in one command, and `termbridge-mcp` also exposes it via MCP resource `termbridge://skill`.
 
-## 使用
+---
+
+## Quick Start
+
+### Option A: Global Install (Recommended for Daily Use)
+
+Installs both `termbridge-mcp` (MCP server) and `termbridge` (CLI for `doctor`, `skill install`, `session approve`) into your `PATH`. Fast startup, works offline.
+
+```bash
+npm install -g @summerxzp/termbridge-mcp
+termbridge doctor          # verify SSH, auth helper, agentd, config
+termbridge skill install   # install/update SKILL.md for your AI client
+```
+
+Then configure your MCP client:
+
+```json
+{
+  "mcpServers": {
+    "termbridge": {
+      "command": "termbridge-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+### Option B: Zero-Install via `npx`
+
+One-line setup for popular AI coding clients:
+
+```bash
+# Claude Code
+claude mcp add termbridge -- npx -y @summerxzp/termbridge-mcp@latest
+
+# OpenAI Codex CLI
+codex mcp add termbridge -- npx -y @summerxzp/termbridge-mcp@latest
+```
+
+Or add to your MCP config (Cursor / Trae / OpenCode / Claude Desktop):
 
 ```json
 {
@@ -22,26 +59,30 @@ Rust 二进制通过 npm **平台包**分发（借鉴 esbuild / Biome / SWC 的�
 }
 ```
 
-## 发版（CI 中执行，勿手动提交 package.json 版本）
+> Using `npx` without global install? You can still run any CLI subcommand via:
+> ```bash
+> npx -y -p @summerxzp/termbridge-mcp termbridge doctor
+> npx -y -p @summerxzp/termbridge-mcp termbridge skill install
+> npx -y -p @summerxzp/termbridge-mcp termbridge session approve <session_id>
+> ```
 
-```bash
-# 1. 从 release staging 目录生成 3 个平台包 + 同步主包版本
-node scripts/build-platform-packages.mjs \
-  --version 0.3.0 \
-  --os-arch win32-x64 --staging <dir>/termbridge-windows-x86_64 \
-  --os-arch linux-x64 --staging <dir>/termbridge-linux-x86_64 \
-  --os-arch darwin-arm64 --staging <dir>/termbridge-macos-arm64
+---
 
-# 2. 逐个 npm publish（平台包在前，主包最后）
-npm publish generated/termbridge-win32-x64
-npm publish generated/termbridge-linux-x64
-npm publish generated/termbridge-darwin-arm64
-npm publish .
-```
+## Supported Platforms
 
-建议接入 release.yml（见仓库 workflow），并配置 npmjs Trusted Publishing（OIDC）替代长期 token。
+Prebuilt native binaries are installed automatically via npm `optionalDependencies` (zero postinstall downloads):
 
-## 与 packaging/npm（过渡壳）的关系
+| Platform | Package | Support Tier & Baseline |
+|---|---|---|
+| Windows x64 | `@summerxzp/termbridge-win32-x64` | **Primary** — Windows 10+ / Server 2016+ (static CRT) |
+| Linux x64 | `@summerxzp/termbridge-linux-x64` | **Primary** — Any modern Linux distro (musl static, zero glibc deps) |
+| macOS Apple Silicon | `@summerxzp/termbridge-darwin-arm64` | **CI-built / Community** — macOS 11+ (built & tested in CI; not tested on physical Mac hardware) |
 
-`packaging/npm` 是过渡期「npm 壳 + GitHub Releases 下载」方案（GitHub 通畅环境的
-备选）；本目录是主渠道。两者发同一批二进制，不冲突。
+Remote persistent daemon (`termbridge-agentd`) bundles **Linux `x86_64` and `aarch64`** static binaries (both built & unit-tested in CI); standard SSH sessions (`persistent=false`) work on any remote Linux/Unix host regardless of architecture.
+Need a Node-free install? Download from [GitHub Releases](https://github.com/summerxzp/TermBridge/releases) or use the one-line installer in the [repository README](https://github.com/summerxzp/TermBridge#readme).
+
+## Links
+
+- Documentation & Architecture (ADRs): https://github.com/summerxzp/TermBridge#readme
+- Getting Started Guide: https://github.com/summerxzp/TermBridge/blob/master/docs/getting-started.md
+- Issues & Releases: https://github.com/summerxzp/TermBridge/releases

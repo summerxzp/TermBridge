@@ -27,14 +27,55 @@ TermBridge 是一个 MCP（Model Context Protocol）server，通过 stdio 与 AI
 - **Persistent Runtime（可选）**：opt-in 部署远端 daemon，支持 session 跨 MCP 重启保活、detach/attach
 - **Host Policy（ADR-0017）**：per-host 连接策略配置（`hosts.toml`），声明认证方式偏好（key / password / auto）与 session 持久化偏好（standard / persistent）。无配置时行为与 0.1.x 完全一致
 - **Agent Terminal Protocol**：ADR-0013 定义的 7 条规则，确保 Agent 正确处理 completion / timeout / disconnect / TUI
-- **跨平台**：Windows / Linux / macOS 预构建二进制（macOS Apple Silicon 原生，Intel Mac 可走 Rosetta 2），CLI + GUI + MCP 三种消费者
+- **跨平台**：Windows x64 / Linux x64 主力验证，提供 macOS Apple Silicon CI 预构建包，CLI + GUI + MCP 三种消费者
 - **安全边界严格**：host key 严格校验、密码脱敏日志、SFTP 路径策略、凭据不进 MCP schema
 
 ## 安装
 
-### 方式一：npm（长期主渠道，推荐）
+### 方式一：npm 全局安装（日常主力，推荐）
 
-MCP 客户端直接配置，无需手动下载二进制：
+一次安装同时把 `termbridge-mcp`（MCP server）和 `termbridge`（人类管理员 CLI：`doctor` / `skill install` / `session approve`）装入 `PATH`，启动快且支持离线：
+
+```bash
+npm install -g @summerxzp/termbridge-mcp
+termbridge doctor          # 一键检查 SSH / auth-helper / agentd / hosts.toml / SKILL.md
+termbridge skill install   # 自动探测并安装/同步 SKILL.md 到你的 AI 客户端
+```
+
+接入 MCP 客户端（一行命令或写入 JSON）：
+
+```bash
+# Claude Code
+claude mcp add termbridge -- termbridge-mcp
+
+# OpenAI Codex CLI
+codex mcp add termbridge -- termbridge-mcp
+```
+
+或手动添加到 MCP 配置（Cursor / Trae / OpenCode / Claude Desktop）：
+
+```json
+{
+  "mcpServers": {
+    "termbridge": {
+      "command": "termbridge-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+### 方式二：npx 零安装（尝鲜 / 自动追最新）
+
+无需全局安装，适合快速体验或固定走最新版本：
+
+```bash
+# Claude Code
+claude mcp add termbridge -- npx -y @summerxzp/termbridge-mcp@latest
+
+# OpenAI Codex CLI
+codex mcp add termbridge -- npx -y @summerxzp/termbridge-mcp@latest
+```
 
 ```json
 {
@@ -47,39 +88,53 @@ MCP 客户端直接配置，无需手动下载二进制：
 }
 ```
 
-> 薄主包 `@summerxzp/termbridge-mcp` 启动时转发到当前平台的原生二进制；平台包
-> `@summerxzp/termbridge-<os>-<arch>`（win32-x64 / linux-x64 / darwin-arm64，内含
-> 完整 release 目录）经 optionalDependencies 自动安装，零下载、零缓存。
-> 更新：`npx -y @summerxzp/termbridge-mcp@latest`。
+> 薄主包 `@summerxzp/termbridge-mcp` 通过 `optionalDependencies` 自动匹配当前平台包
+> `@summerxzp/termbridge-<os>-<arch>`（win32-x64 / linux-x64 / darwin-arm64，内含完整 release 目录），零 postinstall 下载。
+> 未全局安装时，仍可通过 `npx -y -p @summerxzp/termbridge-mcp termbridge <子命令>` 运行 CLI（例如 `doctor` / `skill install` / `session approve <id>`）。
 
-### 方式二：下载预构建二进制
+### 方式三：一行安装脚本（无 Node.js 环境）
 
-从 [GitHub Release](https://github.com/summerxzp/TermBridge/releases/latest) 下载对应平台的压缩包：
+直接从 GitHub Releases 下载并校验 SHA256，自动安装到 `~/.local/lib/termbridge`（软链至 `~/.local/bin`）或 `%LOCALAPPDATA%\TermBridge\bin`：
 
-| 平台 | 文件 | 兼容性基线 |
+```bash
+# Linux (x86_64) & macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/summerxzp/TermBridge/master/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64, PowerShell)
+irm https://raw.githubusercontent.com/summerxzp/TermBridge/master/scripts/install.ps1 | iex
+```
+
+### 方式四：手动下载预构建二进制
+
+从 [GitHub Release](https://github.com/summerxzp/TermBridge/releases/latest) 下载对应平台的压缩包（与 npm 平台包 1:1 对齐）：
+
+| 平台 | 文件 | 支持级别与兼容性基线 |
 |------|------|-----------|
-| Windows x86_64 | `termbridge-windows-x86_64.zip` | Win10+ / Server 2016+，静态 CRT，无需安装 VC++ Redistributable |
-| Linux x86_64 | `termbridge-linux-x86_64.tar.gz` | musl 静态链接，无 glibc / 运行库依赖（Ubuntu / Debian / RHEL / Rocky / Alpine 等） |
-| macOS Apple Silicon (M1/M2/M3...) | `termbridge-macos-arm64.tar.gz` | macOS 11+（Big Sur） |
+| Windows x86_64 | `termbridge-windows-x86_64.zip` | **主力验证** — Win10+ / Server 2016+，静态 CRT，无需安装 VC++ Redistributable |
+| Linux x86_64 | `termbridge-linux-x86_64.tar.gz` | **主力验证** — musl 静态链接，无 glibc / 运行库依赖（Ubuntu / Debian / RHEL / Rocky / Alpine 等） |
+| macOS Apple Silicon (M1/M2/M3...) | `termbridge-macos-arm64.tar.gz` | **CI 构建 / 社区验证** — macOS 11+（Big Sur），CI 自动构建并跑通单测，暂无真机实测，欢迎反馈 Issue |
 
 > **Linux 二进制为 musl 静态链接**，不依赖目标机 glibc 或其它运行库。支持标准 DNS 与 `/etc/hosts` 主机名解析；依赖 NSS 特有集成（mDNS `.local`、SSSD/LDAP 企业主机名）的环境请使用标准 DNS 域名或 IP 连接。
 >
-> macOS Intel 用户：当前暂无预构建包，请自行从源码构建，或等待后续 x86_64 macOS release。
+> **关于其他本地架构**：Linux ARM64 与 macOS Intel (`x86_64`) 主控端当前不单独发布预构建包（Intel Mac 无法运行 arm64 二进制），有需要请按下方「从源码构建」编译。远端目标服务器不受此限制：标准会话支持任意架构 Linux/Unix，`persistent=true` 持久会话内置 `linux-x86_64` 与 `linux-aarch64` 双架构 `agentd`（均在 CI 原生跑通单测）。
 
 解压后包含（归档为扁平结构，文件直接位于解压根目录）：
 
 ```
 ├── termbridge-mcp            MCP server 主入口
-├── termbridge                CLI（人类管理员工具，可选）
+├── termbridge                CLI（人类管理员工具：doctor / skill / session / connect）
 ├── termbridge-auth-helper    凭据 helper（必须与 mcp 同目录）
 ├── mcp-config.json           MCP 配置模板
 ├── SKILL.md                  Agent Skill
 ├── README.txt                快速开始
 └── resources/agentd/
-    └── linux-x86_64/         远端 daemon（musl 静态，任意 Linux 发行版可运行；open_session(persistent=true) 自动部署，无需手动操作）
+    ├── linux-x86_64/         远端 daemon（musl 静态，open_session(persistent=true) 自动部署）
+    └── linux-aarch64/        远端 ARM64 daemon（musl 静态，自动按远端架构部署）
 ```
 
-### 方式三：从源码构建
+### 方式五：从源码构建
 
 **前置要求**：
 - Rust toolchain（stable，建议 1.75+）
@@ -106,28 +161,17 @@ Host my-server
     IdentityFile ~/.ssh/id_ed25519
 ```
 
-### 第 2 步：接入 MCP 客户端
+### 第 2 步：一键自检与安装 Agent Skill
 
-将 `mcp-config.json` 导入你的 AI 客户端，或手动配置：
-
-```json
-{
-  "mcpServers": {
-    "termbridge": {
-      "command": "/path/to/termbridge-mcp",
-      "args": []
-    }
-  }
-}
+```bash
+termbridge doctor                   # 检查二进制 / SSH / auth-helper / agentd / hosts.toml / SKILL.md
+termbridge skill install            # 自动探测并安装/同步 SKILL.md 到 Claude / Codex / Cursor / Trae / OpenCode
+termbridge skill status             # 检查已安装 SKILL.md 版本是否与二进制一致
 ```
 
-> `termbridge-auth-helper` 必须与 `termbridge-mcp` 在同一目录，否则首次认证会 fallback 到不支持状态。
+> 若通过手动解压二进制安装，请保持 `termbridge-auth-helper`、`termbridge-mcp` 与 `resources/` 在同一目录。`termbridge-mcp` 同时通过 MCP Resource `termbridge://skill` 暴露完整操作协议，未手动安装 Skill 文件的客户端也可直接读取。
 
-### 第 3 步：安装 Agent Skill
-
-将 [SKILL.md](skills/termbridge/SKILL.md) 安装到你的 AI Agent 的 skill 目录，确保 Agent 遵守 Agent Terminal Protocol（ADR-0013）。
-
-### 第 4 步：首次连接新服务器
+### 第 3 步：首次连接新服务器
 
 如果目标服务器尚未部署你的 SSH 公钥，让 Agent 调用 `bootstrap_host`：
 
@@ -249,8 +293,9 @@ bootstrap_host(host)
 无 IdentityFile → 自动生成 ed25519 keypair（~/.ssh/id_ed25519）
     │
     ▼
-弹出凭据输入（Windows CredUI / POSIX tty）
+弹出凭据输入（CredUI / zenity·kdialog·yad / osascript / ASKPASS / tty）
     ├── 用户取消 → status: cancelled
+    ├── 等待超时 → status: timed_out（默认 5 分钟）
     │
     ▼
 密码 SSH 认证（一次性）
@@ -289,6 +334,7 @@ status: bootstrapped
 | `already_configured` | 已有可用 key 认证（SSH Agent 或 IdentityFile），无需 bootstrap |
 | `bootstrapped` | 密码认证 + 公钥部署 + key 验证均成功 |
 | `cancelled` | 用户取消密码输入 |
+| `timed_out` | 超过等待窗口未响应（默认 5 分钟，`TERMBRIDGE_PROMPT_TIMEOUT` 可调） |
 | `authentication_failed` | 密码错误 |
 | `bootstrap_failed` | 公钥已部署但 key 重连验证失败（检查 sshd 配置 / 权限 / SELinux） |
 
@@ -316,7 +362,7 @@ Host *
     UserKnownHostsFile ~/.ssh/known_hosts
 ```
 
-**支持**：HostName / User / Port / IdentityFile / ProxyJump / StrictHostKeyChecking / UserKnownHostsFile / IdentitiesOnly
+**支持**：HostName / User / Port / IdentityFile / ProxyJump / StrictHostKeyChecking / UserKnownHostsFile / IdentitiesOnly / IdentityAgent
 
 **认证优先级**：SSH Agent > IdentityFile > （bootstrap_host 时的密码认证）
 
@@ -362,11 +408,14 @@ daemon 管理 PTY + OutputBuffer（Unix socket 通信）
 [hosts.prod]
 auth = "key"           # key | password | auto（auto 等价 key-only）
 session = "standard"   # standard | persistent
+allowed_remote_paths = ["/srv/app", "/var/log/myapp"]  # 可选：限制 SFTP 远端路径（支持 ~）
 
 [hosts."192.168.1.180"]   # IP / 点号别名必须加引号，否则 TOML 解析为嵌套表
 auth = "password"
 session = "standard"
 ```
+
+> 支持按需热重载：修改或修复 `hosts.toml` 后下一次调用自动生效，无需重启 `termbridge-mcp`。
 
 | auth | session | 用途 |
 |---|---|---|
@@ -387,11 +436,18 @@ explicit tool argument  >  host policy  >  system default
 
 Host Policy = 用户意图。`bootstrap_host` 成功**不修改** hosts.toml，只返回 `hint` 建议用户手动切换；TermBridge 永不作为连接/认证/session 操作的副作用隐式修改配置。
 
-### CLI
+### CLI 常用命令
 
 ```bash
-termbridge policy              # 查看所有已配置 host 的策略
-termbridge policy prod         # 查看单 host 有效值 + 修改提示
+termbridge doctor                       # 一键诊断本机环境（二进制/SSH/凭据/agentd/hosts.toml/SKILL.md）
+termbridge skill install                # 一键安装或同步内置 SKILL.md 到 AI 客户端目录
+termbridge skill status                 # 检查各客户端 SKILL.md 版本同步状态
+termbridge hosts                        # 列出 ~/.ssh/config 中发现的 Host
+termbridge policy [host]                # 查看已配置 host 的连接策略
+termbridge mcp list                     # 列出本机运行中的 termbridge-mcp 实例
+termbridge session list                 # 列出 MCP server 当前管理的 session
+termbridge session approve <session_id> # 人工批准某 session 放行 confirm 级命令（hard-deny 仍生效）
+termbridge connect <host>               # 进入人类管理员交互式 PTY 终端
 ```
 
 > 设计动机与完整否决项见 [ADR-0017](docs/adr/0017-host-connection-policy.md)。
@@ -456,9 +512,12 @@ TermBridge/
 │   └── termbridge-auth-helper/       # 独立凭据 helper（跨平台）
 ├── agentd/                           # 远端 daemon（Linux only）
 ├── gui/                              # Tauri v2 + React + xterm.js
-├── skills/termbridge/SKILL.md        # Agent Skill
+├── skills/termbridge/SKILL.md        # Agent Skill（同时内嵌至二进制与 MCP Resource）
+├── packaging/npm-platform/           # npm 主包与平台包构建脚本
+├── scripts/                          # 无 Node 一行安装脚本（install.sh / install.ps1）
+├── server.json                       # 官方 MCP Registry 清单
 ├── examples/mcp/                     # MCP 配置模板
-└── docs/adr/                         # 架构决策记录
+└── docs/adr/                         # 架构决策记录（ADR-0001 ~ ADR-0020）
 ```
 
 ## 路线图
@@ -487,7 +546,7 @@ TermBridge/
 | T17 attach/cursor 边界 | 8/8 ✅ |
 | Cross-restart E2E | 5/5 ✅ |
 | T16 resize | 6/6 ✅ |
-| 单元测试 | 298/298 ✅ |
+| 单元测试（`termbridge` + `agentd` + `auth-helper`） | 516/516 ✅ |
 
 ## 许可证
 

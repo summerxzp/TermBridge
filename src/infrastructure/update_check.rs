@@ -41,6 +41,15 @@ pub fn check_for_updates() {
         tracing::debug!("update check disabled by {UPDATE_CHECK_ENV}");
         return;
     }
+    // npx -y @summerxzp/termbridge-mcp@latest 每次由 npm 解析版本，避免额外噪声
+    if std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.contains("_npx")))
+        .unwrap_or(false)
+    {
+        tracing::debug!("update check skipped under npx cache");
+        return;
+    }
     let Some(path) = cache_path() else {
         tracing::debug!("update check: no cache dir available");
         return;
@@ -50,10 +59,20 @@ pub fn check_for_updates() {
     // 1) 同步提示：缓存记录的最新版本 > 当前版本（仅提示，不自动安装）
     if let Some(c) = cache.as_ref() {
         if is_newer(&c.version, CURRENT_VERSION) {
+            let is_npm = std::env::var("TERMBRIDGE_INSTALL_METHOD")
+                .is_ok_and(|v| v.eq_ignore_ascii_case("npm"));
+            let upgrade_hint = if is_npm {
+                "npm install -g @summerxzp/termbridge-mcp@latest（或 npx -y @summerxzp/termbridge-mcp@latest）".to_string()
+            } else {
+                format!(
+                    "npm install -g @summerxzp/termbridge-mcp@latest 或到 GitHub Releases 下载：https://github.com/{REPO_OWNER}/{REPO_NAME}/releases"
+                )
+            };
             // stderr（MCP stdio 通道留 stdout；CLI 无 tracing subscriber 也可见）
             eprintln!(
                 "\nTermBridge 更新可用：当前 v{CURRENT_VERSION} → v{latest}\n\
-                 升级方式：npx -y @summerxzp/termbridge-mcp@latest 或到 GitHub Releases 下载：https://github.com/{REPO_OWNER}/{REPO_NAME}/releases\n\
+                 升级方式：{upgrade_hint}\n\
+                 升级后运行 `termbridge skill install` 可一键同步 SKILL.md\n\
                  禁用检查：{UPDATE_CHECK_ENV}=1\n",
                 latest = c.version,
             );
