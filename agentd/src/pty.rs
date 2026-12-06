@@ -115,6 +115,16 @@ impl Pty {
             };
         // cwd 非法（含 NUL）时保持旧行为：跳过 chdir
         let cwd_c = cwd.and_then(|d| CString::new(d).ok());
+        // fork 前读取最大 fd 上限（fallback 循环用，仅当内核 <5.9 不支持 close_range 时生效），
+        // 上限钳制在 65536 避免 RLIMIT_NOFILE=1048576 导致子进程慢循环。
+        let max_fd_fallback: libc::c_int = {
+            let lim = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+            if lim > 3 && lim <= 65536 {
+                lim as libc::c_int
+            } else {
+                4096
+            }
+        };
 
         // fork 子进程执行 shell
         // SAFETY: fork 后子进程仅调用 async-signal-safe 的 libc 函数
@@ -143,8 +153,19 @@ impl Pty {
                     libc::dup2(slave_fd, 0); // dup2 清除副本的 CLOEXEC → 0/1/2 在 exec 后存活
                     libc::dup2(slave_fd, 1);
                     libc::dup2(slave_fd, 2);
-                    if slave_fd > 2 {
-                        libc::close(slave_fd); // 关闭原 slave（0/1/2 是副本）
+                    // 彻底关闭 >= 3 的全部继承 fd（消除并发 openpty→set_cloexec 窗口与宿主未设 CLOEXEC 的 fd 泄漏）：
+                    // 优先 Linux 5.9+ 的 SYS_close_range(3, u32::MAX, 0)（O(1)、async-signal-safe），
+                    // 旧内核 / seccomp 返回非 0 时退回有界 close(3..max_fd) 循环。
+                    if libc::syscall(
+                        libc::SYS_close_range,
+                        3usize,
+                        u32::MAX as usize,
+                        0usize,
+                    ) != 0
+                    {
+                        for fd in 3..max_fd_fallback {
+                            libc::close(fd);
+                        }
                     }
                     // 恢复常见交互信号默认行为（避免继承 daemon 的忽略策略）
                     libc::signal(libc::SIGINT, libc::SIG_DFL);
