@@ -678,13 +678,17 @@ port 22
     #[test]
     fn expand_tilde_home() {
         let _guard = HOME_ENV_LOCK.lock();
-        // 保存并恢复 HOME，避免影响并行测试
+        // 保存并恢复 HOME，避免影响并行测试（Windows 上 dirs_or_home 优先 Win32 home_dir，
+        // 不受 MSYS/Git Bash 的 HOME=/c/... 干扰）
         let saved_home = std::env::var_os("HOME");
         std::env::set_var("HOME", "/tmp/fakehome");
+        let expected_home = dirs_or_home().expect("home dir should resolve");
+        #[cfg(not(windows))]
+        assert_eq!(expected_home, PathBuf::from("/tmp/fakehome"));
 
         let p = expand_tilde("~/foo/bar");
         // Windows 上 join 用 \ 分隔，比较 PathBuf 而非字符串
-        let expected = PathBuf::from("/tmp/fakehome").join("foo").join("bar");
+        let expected = expected_home.join("foo").join("bar");
         assert_eq!(p, expected);
         assert!(!p.to_string_lossy().contains('~'));
 
@@ -714,12 +718,15 @@ port 2222
         // 保存并恢复 HOME，避免影响并行测试
         let saved_home = std::env::var_os("HOME");
         std::env::set_var("HOME", "/tmp/fakehome");
+        let expected_home = dirs_or_home().expect("home dir should resolve");
+        #[cfg(not(windows))]
+        assert_eq!(expected_home, PathBuf::from("/tmp/fakehome"));
 
         let host = parse_ssh_g("testhost", SAMPLE_G).unwrap();
         // SAMPLE_G 只有一个 userknownhostsfile 路径
         assert_eq!(host.user_known_hosts_files.len(), 1, "单路径应收集为 1 元素 Vec");
         let p = &host.user_known_hosts_files[0];
-        let expected = PathBuf::from("/tmp/fakehome").join(".ssh").join("known_hosts");
+        let expected = expected_home.join(".ssh").join("known_hosts");
         assert_eq!(p, &expected);
         assert!(!p.to_string_lossy().contains('~'));
 
@@ -736,6 +743,9 @@ port 2222
         // Phase 2 应收集全部（Phase 1 仅取首个）。
         let saved_home = std::env::var_os("HOME");
         std::env::set_var("HOME", "/tmp/fakehome");
+        let expected_home = dirs_or_home().expect("home dir should resolve");
+        #[cfg(not(windows))]
+        assert_eq!(expected_home, PathBuf::from("/tmp/fakehome"));
 
         let g = r#"user u
 hostname h
@@ -748,8 +758,8 @@ userknownhostsfile ~/.ssh/known_hosts ~/.ssh/known_hosts2
             2,
             "应收集全部 2 个路径（Phase 2 多文件支持）"
         );
-        let expected1 = PathBuf::from("/tmp/fakehome").join(".ssh").join("known_hosts");
-        let expected2 = PathBuf::from("/tmp/fakehome").join(".ssh").join("known_hosts2");
+        let expected1 = expected_home.join(".ssh").join("known_hosts");
+        let expected2 = expected_home.join(".ssh").join("known_hosts2");
         assert_eq!(host.user_known_hosts_files[0], expected1);
         assert_eq!(host.user_known_hosts_files[1], expected2);
 
