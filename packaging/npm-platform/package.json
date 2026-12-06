@@ -1,6 +1,6 @@
 {
   "name": "@summerxzp/termbridge-mcp",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "TermBridge — Persistent, recoverable SSH/SFTP remote terminal runtime (MCP server & CLI) for AI agents.",
   "license": "MIT",
   "homepage": "https://github.com/summerxzp/TermBridge#readme",
@@ -38,8 +38,8 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "@summerxzp/termbridge-win32-x64": "0.3.4",
-    "@summerxzp/termbridge-linux-x64": "0.3.4",
-    "@summerxzp/termbridge-darwin-arm64": "0.3.4"
+    "@summerxzp/termbridge-win32-x64": "0.3.5",
+    "@summerxzp/termbridge-linux-x64": "0.3.5",
+    "@summerxzp/termbridge-darwin-arm64": "0.3.5"
   }
 }

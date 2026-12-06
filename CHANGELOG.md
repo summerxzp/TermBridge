@@ -5,6 +5,46 @@ All notable changes to TermBridge are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-06
+
+Windows & Linux 全量 Code Review 修复（`docs/code-review-2026-12-06.md`）、`agentd` 持久会话可靠性补齐（含远端 ARM64 支持）以及分发与开箱易用性全面升级。
+
+### Added
+
+- **CLI 开箱体验升级**：
+  - `termbridge skill install | status | print`：编译期内置 `SKILL.md`，自动探测本机 AI 客户端（Claude Code / Codex / Cursor / Trae / OpenCode）一键安装与版本同步，彻底解决 `npx` 找不到 `SKILL.md` 与升级版本漂移问题
+  - `termbridge doctor`：一键诊断二进制路径、`termbridge-mcp`、`termbridge-auth-helper`、凭据弹窗通道、内置 `agentd`、OpenSSH / `~/.ssh/config`、`hosts.toml` 合法性、Control IPC 实例与 `SKILL.md` 同步状态
+  - 嵌套 CLI 子命令 `termbridge mcp list` 与 `termbridge session list|approve <id> [--mode ...]`（保留旧横杠子命令作隐藏兼容别名）
+- **MCP Server 增强**：
+  - 新增 `list_sessions` 工具（总计 22 个 MCP 工具），支持列出当前 MCP 实例管理的全部本地会话
+  - 通过 MCP Resource `termbridge://skill` 直接暴露内置 `SKILL.md`，未手动安装本地 Skill 文件的客户端也可直接读取操作协议
+  - `sftp_list` 默认 `limit=500` 返回 `total_entries` 与 `truncated`；`get_session_timeline` 默认返回最近 50 条事件；`persistent=true` 持久会话现已完整支持全部 6 个 SFTP 工具与 `detect_remote_env`
+- **分发与生态**：
+  - 新增官方 MCP Registry 清单 `server.json`
+  - 新增无 Node.js 一行安装脚本 `scripts/install.sh`（Linux x86_64 / macOS Apple Silicon）与 `scripts/install.ps1`（Windows x86_64），自动校验 `.sha256` 并配置 `PATH`
+  - 远端 `termbridge-agentd` 升级为 `linux-x86_64` + `linux-aarch64` 双架构 musl 静态构建（CI 原生单测通过），自动按远端 `uname -m` 部署
+  - `hosts.toml` 支持基于文件元数据的按需热重载与 ASCII 大小写不敏感 Host 回退，修改配置无需重启 `termbridge-mcp`
+
+### Fixed
+
+- **Auth Helper & 凭据链路（Linux & Windows）**：
+  - 修复 Linux 桌面急切求值导致一次连弹 zenity / kdialog / yad 多个密码框的问题（改为函数指针惰性调用）
+  - 修复 `kill_helper` 在 Unix 上直接发 `SIGKILL` 绕过 `signal_guard` 的问题（先发 `SIGTERM` 按进程组 `-pid` 清理，宽限后再 `SIGKILL`），防止孤儿弹窗与终端残留无回显模式
+  - 补齐 `/dev/tty` `EINTR`/退格/`Ctrl+U`/`Ctrl+D`/清零处理；Windows 支持 `TERMBRIDGE_ASKPASS`、修复宽字符 NUL 终止及空密码/空用户名语义
+- **Persistent Runtime & `agentd`**：
+  - 修复 `Pty::spawn` 漏调 `TIOCSCTTY` 导致持久会话无控制终端（`no job control`、`Ctrl+C` 无效、`/dev/tty` 报 `ENXIO`）并兜底 `TERM=xterm-256color`
+  - 修复持久会话 `send_control` 序列化 `ctrl_c` 与 `agentd` 仅认 `ctrl+c` 导致的 100% 失败；同步对齐 `ControlKey::from_name` 与 `SKILL.md`
+  - 打破 `DaemonClientInner` `Arc` 循环引用，消除 `list_remote_sessions`/`detach`/`close` 泄漏 SSH 连接与远端 `agentd proxy` 进程
+  - `BUILD_VERSION` 改用 `env!("CARGO_PKG_VERSION")` 并按版本+架构隔离本地缓存，修复远端 `agentd` 自动升级永不触发的问题；补齐 `agentd` socket `0700`+`umask(0o177)`+`SO_PEERCRED` 校验与 `flock` 启动锁
+- **SSH / SFTP / Security / Control IPC**：
+  - 修复 SFTP 远端 `~` 展开端到端失效（`home()` 优先 `expand_path("~")` 回退 `canonicalize(".")`，规范化展开路径透传全部 SFTP 操作），升级 128 KiB 缓冲流式传输、下载大小校验与 RAII 临时文件清理
+  - 修复 `bootstrap_host` 追加 `authorized_keys` 缺前导/尾随换行粘连密钥、ProxyJump 跳板生命周期提前释放等问题
+  - 切换 russh 原生 keepalive + `nodelay`，补齐 `IdentitiesOnly` / `IdentityAgent` / `keyboard-interactive` 回退 / Windows 带空格未加引号 `userknownhostsfile` 解析 / `bootstrap_host` 与通道超时
+  - 统一 Control IPC UID 隔离目录（`0700` + 属主/非 symlink 校验）、原子 `0600` 写入 discovery token、Windows 存活 PID 检测与 `PIPE_REJECT_REMOTE_CLIENTS`；MCP server 增加 `SIGTERM`/`SIGINT` 优雅退出清理
+  - 修复 OutputBuffer/ANSI 畸形 CSI 吞文本、watch 驱动 `settle` 与单调游标、`regex::bytes` `wait_for`、UTF-8 分页边界对齐；加固 Policy 变体拦截与 PKCS#8/截断 PEM/`sshpass`/`curl -u` 脱敏
+- **npm 打包与 CI**：
+  - 清理废弃的 `packaging/npm/` 与主包冗余的 `termbridge-auth-helper` bin 入口；`launcher.js` 改异步 `spawn` + 信号转发；重写面向用户的 npmjs.com 首页文档；`release.yml` 前置版本一致性门禁（校验 `Cargo.toml` / `SKILL.md` / `server.json`）并修正 Windows 静态 CRT 大小写敏感漏检；`ci.yml` 新增 musl 主库全量单测
+
 ## [0.3.4] - 2026-09-11
 
 三平台发布二进制兼容性基线（ADR-0020）。修复 v0.3.1 起 Linux 产物无法在 Ubuntu 22.04 / RHEL 9 / Debian 12 等系统运行的 GLIBC_2.39 问题。
