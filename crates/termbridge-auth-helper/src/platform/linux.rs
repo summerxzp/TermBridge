@@ -34,14 +34,17 @@ pub fn prompt_password(host: &str, user: &str, reason: &str) -> PromptOutcome {
     trace.push("TERMBRIDGE_ASKPASS not set".into());
 
     // 2. GUI 链：仅在显示会话存在时尝试（DISPLAY / WAYLAND_DISPLAY 是启发式
-    //    预检；真正的判定是执行后的级联信号分类）
+    //    预检；真正的判定是执行后的级联信号分类）。
+    //    必须用函数指针惰性求值：若写成数组元素直接调用，会在进循环前同时依次
+    //    弹出全部已安装的 zenity / kdialog / yad 窗口。
     if has_display_session() {
-        for (name, result) in [
-            ("zenity", zenity(&prompt)),
-            ("kdialog", kdialog(&prompt)),
-            ("yad", yad(&prompt)),
-        ] {
-            match result {
+        let providers: [(&str, fn(&str) -> DialogResult); 3] = [
+            ("zenity", zenity),
+            ("kdialog", kdialog),
+            ("yad", yad),
+        ];
+        for (name, provider) in providers {
+            match provider(&prompt) {
                 DialogResult::Success { stdout } => {
                     return match name {
                         // zenity --username 官方输出格式 "user|password"

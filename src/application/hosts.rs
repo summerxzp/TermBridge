@@ -65,39 +65,55 @@ impl Default for HostManager {
 /// - 每个别名过滤通配符（含 `*` 或 `?`）
 /// - 紧随其后的 `HostName <addr>` 行关联到最近的 Host（若存在）
 fn parse_host_entries(content: &str) -> Vec<HostEntry> {
-    let mut entries = Vec::new();
+    let mut entries: Vec<HostEntry> = Vec::new();
     let mut current_aliases: Vec<String> = Vec::new();
 
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    for raw_line in content.lines() {
+        // 剥离行内注释（简单按 `#` 截断，跳过引号外的注释）
+        let line = strip_inline_comment(raw_line).trim();
+        if line.is_empty() {
             continue;
         }
-        let mut parts = line.splitn(2, char::is_whitespace);
-        let key = parts.next().unwrap_or("").to_lowercase();
-        let value = parts.next().unwrap_or("").trim().to_string();
+        // OpenSSH 支持 `Key Value` 与 `Key=Value` 两种语法
+        let Some((key_raw, val_raw)) = split_ssh_config_kv(line) else {
+            continue;
+        };
+        let key = key_raw.to_ascii_lowercase();
+        let value = val_raw.trim().trim_matches('"').to_string();
 
         match key.as_str() {
             "host" => {
-                // 每个 token 是一个别名
                 current_aliases = value
                     .split_whitespace()
-                    .filter(|a| !a.contains('*') && !a.contains('?'))
+                    .map(|a| a.trim_matches('"'))
+                    .filter(|a| {
+                        !a.is_empty()
+                            && !a.starts_with('!')
+                            && !a.contains('*')
+                            && !a.contains('?')
+                    })
                     .map(String::from)
                     .collect();
                 for alias in &current_aliases {
-                    entries.push(HostEntry {
-                        alias: alias.clone(),
-                        hostname: None,
-                    });
+                    if !entries.iter().any(|e| &e.alias == alias) {
+                        entries.push(HostEntry {
+                            alias: alias.clone(),
+                            hostname: None,
+                        });
+                    }
                 }
             }
+            "match" => {
+                // Match 块作用域独立，清空上一组 Host 别名防止 HostName 污染
+                current_aliases.clear();
+            }
             "hostname" => {
-                // 关联到最近一批 Host（填充 hostname）
                 if !current_aliases.is_empty() && !value.is_empty() {
                     for alias in &current_aliases {
                         if let Some(entry) = entries.iter_mut().find(|e| &e.alias == alias) {
-                            entry.hostname = Some(value.clone());
+                            if entry.hostname.is_none() {
+                                entry.hostname = Some(value.clone());
+                            }
                         }
                     }
                 }
@@ -108,11 +124,38 @@ fn parse_host_entries(content: &str) -> Vec<HostEntry> {
     entries
 }
 
-/// 默认 ~/.ssh/config 路径。
+fn strip_inline_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn split_ssh_config_kv(line: &str) -> Option<(&str, &str)> {
+    let mut sep_idx = None;
+    for (idx, ch) in line.char_indices() {
+        if ch.is_whitespace() || ch == '=' {
+            sep_idx = Some(idx);
+            break;
+        }
+    }
+    let idx = sep_idx?;
+    let key = &line[..idx];
+    let rest = line[idx..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+    Some((key, rest))
+}
+
+/// 默认 ~/.ssh/config 路径（Windows 优先 dirs::home_dir() 避开 MSYS HOME=/c/...）。
 fn default_ssh_config_path() -> PathBuf {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let home = PathBuf::from(home.unwrap_or_default());
-    home.join(".ssh").join("config")
+    match dirs::home_dir() {
+        Some(home) => home.join(".ssh").join("config"),
+        None => PathBuf::from(".ssh").join("config"),
+    }
 }
 
 #[cfg(test)]

@@ -438,6 +438,10 @@ fn pty_read_loop(
         let n = unsafe { libc::read(master_fd, buf.as_mut_ptr() as *mut _, buf.len()) };
         if n < 0 {
             let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                // 信号中断 read（EINTR）：继续读而非误判 Lost
+                continue;
+            }
             // 非阻塞模式（若设置）的 EAGAIN：短暂 sleep 后重试
             if err.kind() == io::ErrorKind::WouldBlock {
                 thread::sleep(Duration::from_millis(10));

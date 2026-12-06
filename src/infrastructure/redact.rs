@@ -42,9 +42,12 @@ fn authorization_re() -> &'static Regex {
 
 fn pem_key_re() -> &'static Regex {
     RE_PEM_KEY.get_or_init(|| {
-        // 3. PEM 私钥块（含 BEGIN/END 之间所有内容，跨行）。
-        Regex::new(r"-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----")
-            .expect("脱敏正则 RE_PEM_KEY 编译失败")
+        // 3. PEM 私钥块（含 PKCS#8 `-----BEGIN PRIVATE KEY-----`、RSA/EC/OPENSSH/PGP
+        //    以及被日志截断缺 END 尾部的半块私钥，C6）。
+        Regex::new(
+            r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----|$)",
+        )
+        .expect("脱敏正则 RE_PEM_KEY 编译失败")
     })
 }
 
@@ -62,11 +65,12 @@ fn url_userinfo_re() -> &'static Regex {
 
 fn cli_password_re() -> &'static Regex {
     RE_CLI_PASSWORD.get_or_init(|| {
-        // 5. 命令行短选项密码：mysql / mysqldump 的 -pPASSWORD（-p 与密码间无空格；
-        //    有空格时 mysql 是交互式提示，行内无密码）。限定 mysql 家族命令行，
-        //    避免误伤 cp -p / tar -p 等无关短选项。
-        Regex::new(r"(?i)(\b(?:mysql|mysqldump)\b[^\n]*?\s-p)(\S+)")
-            .expect("脱敏正则 RE_CLI_PASSWORD 编译失败")
+        // 5. 命令行密码参数：mysql/mysqldump -pPASS、sshpass -p PASS、curl -u/--user CRED、
+        //    redis-cli -a PASS、通用 --password PASS
+        Regex::new(
+            r"(?i)(\b(?:mysql|mysqldump)\b[^\n]*?\s-p|\bsshpass\b[^\n]*?\s-p\s*|\bcurl\b[^\n]*?\s(?:-u|--user)\s+|\bredis-cli\b[^\n]*?\s-a\s+|--password\s+)(\S+)",
+        )
+        .expect("脱敏正则 RE_CLI_PASSWORD 编译失败")
     })
 }
 
@@ -105,15 +109,17 @@ impl RedactingWriter {
 
 impl Write for RedactingWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        // 累积到行缓冲
+        // tracing MakeWriter 为每条日志事件新建一个 RedactingWriter，写完即 Drop/flush：
+        // 整条事件在 flush/Drop 时一次性脱敏，防止多行 PEM 私钥被按行切碎导致正文泄露（C6）。
+        // 仅在异常超大缓冲（>64 KiB）时提前按行刷新以防 OOM。
         self.line_buf.extend_from_slice(bytes);
-        // 找到最后一个换行符：之前的完整行批量脱敏写出，之后的不完整行留在缓冲等下次
-        if let Some(pos) = self.line_buf.iter().rposition(|&b| b == b'\n') {
-            // split_off(pos+1) 返回 [pos+1, len)（剩余未完成行），self.line_buf 留下 [0, pos+1)（完整行）
-            let remaining = self.line_buf.split_off(pos + 1);
-            let to_write = std::mem::replace(&mut self.line_buf, remaining);
-            let redacted = redact(&String::from_utf8_lossy(&to_write));
-            self.sink.write_all(redacted.as_bytes())?;
+        if self.line_buf.len() > 64 * 1024 {
+            if let Some(pos) = self.line_buf.iter().rposition(|&b| b == b'\n') {
+                let remaining = self.line_buf.split_off(pos + 1);
+                let to_write = std::mem::replace(&mut self.line_buf, remaining);
+                let redacted = redact(&String::from_utf8_lossy(&to_write));
+                self.sink.write_all(redacted.as_bytes())?;
+            }
         }
         Ok(bytes.len())
     }
@@ -296,5 +302,26 @@ mod tests {
         );
         // 非密码类短选项不受影响
         assert_eq!(redact("cp -p a b"), "cp -p a b");
+    }
+
+    #[test]
+    fn redacts_pkcs8_and_truncated_pem_private_keys() {
+        let pkcs8 = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----";
+        assert_eq!(redact(pkcs8), "[REDACTED PRIVATE KEY]");
+
+        let truncated = "log: -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA";
+        assert_eq!(redact(truncated), "log: [REDACTED PRIVATE KEY]");
+    }
+
+    #[test]
+    fn redacts_sshpass_and_curl_user_passwords() {
+        assert_eq!(
+            redact("sshpass -p supersecret ssh user@host"),
+            "sshpass -p [REDACTED] ssh user@host"
+        );
+        assert_eq!(
+            redact("curl -u alice:s3cret https://example.com"),
+            "curl -u [REDACTED] https://example.com"
+        );
     }
 }

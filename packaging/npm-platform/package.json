@@ -2,7 +2,7 @@
   "name": "@summerxzp/termbridge-mcp",
   "version": "0.3.0",
   "description": "TermBridge — Remote Terminal Runtime for AI Agents (MCP)。薄主包：解析当前平台的 @summerxzp/termbridge-<os>-<arch> 平台包并启动二进制，更新/安装全走 npm registry。",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/summerxzp/TermBridge.git"

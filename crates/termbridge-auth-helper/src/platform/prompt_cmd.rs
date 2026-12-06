@@ -8,6 +8,7 @@
 // - 非零 + stdout 非空 → Cancelled（保守：stdout 可能含密码，直接丢弃不解析）
 
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,13 @@ pub enum DialogResult {
 /// 命中时无条件视为 Cancelled（不参与快速退出启发）。
 pub fn run_dialog(cmd: &mut Command, always_cancel_codes: &[i32]) -> DialogResult {
     let start = Instant::now();
+    // 让子进程自成进程组，超时 SIGTERM 时 signal_guard 可按 -pid 一并清理其子/孙进程
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
     let spawned = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -84,9 +92,12 @@ const ENV_FAILURE_PATTERNS: &[&str] = &[
 /// 时若无此检查会被误判为「环境不可用」而级联到下一 provider。
 const USER_CANCEL_PATTERNS: &[&str] = &["user canceled", "user cancelled"];
 
-/// 对话框来不及展示给任何用户的时间上限。GTK/Qt 初始化 ~0.5s，人类阅读 +
-/// 点击取消不可能在 2s 内完成；反过来环境失败（坏 DISPLAY）实测 <0.1s。
-const FAST_FAIL: Duration = Duration::from_secs(2);
+/// 对话框来不及展示给任何用户的时间上限：
+/// - 带未知 stderr 时放宽到 2s（GTK/Qt 初始化报错）
+/// - 无 stderr（典型：用户按 Esc / 点取消）收紧到 300ms，避免用户在 0.5–2s 内
+///   快速点取消时误判为环境不可用而级联到下一弹窗甚至 /dev/tty
+const FAST_FAIL_WITH_STDERR: Duration = Duration::from_secs(2);
+const FAST_FAIL_SILENT: Duration = Duration::from_millis(300);
 
 /// dialog 结果分类（纯函数，单测覆盖）。
 fn classify_dialog(
@@ -123,7 +134,12 @@ fn classify_dialog(
         if always_cancel_codes.contains(&code) {
             return DialogResult::Cancelled;
         }
-        if elapsed < FAST_FAIL {
+        let fast_limit = if stderr.trim().is_empty() {
+            FAST_FAIL_SILENT
+        } else {
+            FAST_FAIL_WITH_STDERR
+        };
+        if elapsed < fast_limit {
             return DialogResult::Unavailable {
                 detail: "exited before showing dialog".into(),
             };
@@ -145,8 +161,15 @@ fn classify_dialog(
 pub fn run_askpass(program: &str, prompt: &str) -> PromptOutcome {
     let mut cmd = Command::new(program);
     cmd.arg(prompt)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
     let spawned = cmd.spawn();
     let child = match spawned {
         Ok(c) => c,

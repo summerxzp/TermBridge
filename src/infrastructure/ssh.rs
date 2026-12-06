@@ -55,7 +55,6 @@ use russh::keys::agent::AgentIdentity;
 use russh::keys::ssh_key;
 use russh::keys::PrivateKeyWithHashAlg;
 use russh::{ChannelMsg, Disconnect};
-use tokio::task::JoinHandle;
 
 use crate::domain::provider::{
     ControlKey, Host, OpenTerminalRequest, PtySize, TerminalHandle, TerminalProvider, TermError,
@@ -406,14 +405,21 @@ impl TerminalProvider for SshProvider {
             "ssh connecting"
         );
 
-        // 连接 + 认证
-        // - key 路径（默认）：connect_session 内部完成（Agent/IdentityFile，ProxyJump 递归）
-        // - password 路径（ADR-0017 §2.3 auth=password）：connect_unauthenticated +
-        //   authenticate_with_password，不尝试 key（policy 已声明密码优先）
+        // 连接 + 认证（带超时保护，防半开连接永久挂起）
         let connected = if let Some(password) = &request.password {
             let mut connected = connect_unauthenticated(host).await?;
-            let ok = authenticate_with_password(&mut connected.handle, &host.user, password.reveal())
-                .await?;
+            let ok = with_timeout(
+                CONNECT_TIMEOUT,
+                authenticate_with_password(&mut connected.handle, &host.user, password.reveal()),
+                || {
+                    TermError::ConnectFailed(format!(
+                        "ssh password auth timed out after {}s (host={})",
+                        CONNECT_TIMEOUT.as_secs(),
+                        host.name
+                    ))
+                },
+            )
+            .await?;
             if !ok {
                 return Err(TermError::AuthFailed);
             }
@@ -424,31 +430,45 @@ impl TerminalProvider for SshProvider {
         };
         let session = connected.handle;
 
-        // 开 channel + request PTY + request shell（§5.1）
-        let channel = session
-            .channel_open_session()
-            .await
-            .map_err(|e| TermError::ChannelError(format!("channel_open_session: {e}")))?;
+        // 开 channel + request PTY + request shell（全部受 CHANNEL_OPEN_TIMEOUT 保护）
+        let channel = with_timeout(
+            CHANNEL_OPEN_TIMEOUT,
+            async {
+                let channel = session
+                    .channel_open_session()
+                    .await
+                    .map_err(|e| TermError::ChannelError(format!("channel_open_session: {e}")))?;
 
-        // russh 0.62 的 request_pty 参数顺序为 (cols, rows)：col_width 在前，
-        // row_height 在后（此前传反导致远端 PTY 尺寸颠倒）。
-        channel
-            .request_pty(
-                false,
-                "xterm-256color",
-                request.pty_size.cols as u32, // col_width —— 列在前
-                request.pty_size.rows as u32, // row_height —— 行在后
-                0,
-                0,
-                &[],
-            )
-            .await
-            .map_err(|e| TermError::ChannelError(format!("request_pty: {e}")))?;
+                // russh 0.62 的 request_pty 参数顺序为 (cols, rows)：col_width 在前，row_height 在后
+                channel
+                    .request_pty(
+                        false,
+                        "xterm-256color",
+                        request.pty_size.cols as u32, // col_width —— 列在前
+                        request.pty_size.rows as u32, // row_height —— 行在后
+                        0,
+                        0,
+                        &[],
+                    )
+                    .await
+                    .map_err(|e| TermError::ChannelError(format!("request_pty: {e}")))?;
 
-        channel
-            .request_shell(true)
-            .await
-            .map_err(|e| TermError::ChannelError(format!("request_shell: {e}")))?;
+                channel
+                    .request_shell(true)
+                    .await
+                    .map_err(|e| TermError::ChannelError(format!("request_shell: {e}")))?;
+
+                Ok(channel)
+            },
+            || {
+                TermError::ChannelError(format!(
+                    "open pty+shell timed out after {}s (host={})",
+                    CHANNEL_OPEN_TIMEOUT.as_secs(),
+                    host.name
+                ))
+            },
+        )
+        .await?;
 
         tracing::info!(host = %host.name, "pty + shell requested");
 
@@ -466,6 +486,29 @@ impl TerminalProvider for SshProvider {
 // ───────────────────────────────────────────────────────────────────────────
 
 impl SshProvider {
+    /// 直接建立 SSH 连接并打开独立 SFTP subsystem（不分配 PTY/shell），
+    /// 供 `PersistentProvider::deploy_runtime` 与 persistent 会话上的 SFTP 工具复用。
+    /// 返回 `(SftpProvider, ConnectResult)`：调用方使用完毕后释放 `ConnectResult` 即可关闭连接。
+    pub async fn open_sftp_session(
+        &self,
+        host: &Host,
+    ) -> Result<(crate::infrastructure::sftp::SftpProvider, ConnectResult), TermError> {
+        let connected = connect_session(host, 0).await?;
+        let sftp = with_timeout(
+            SFTP_OPEN_TIMEOUT,
+            crate::infrastructure::sftp::SftpProvider::open(&connected.handle),
+            || {
+                TermError::SftpError(format!(
+                    "open_sftp_session timed out after {}s (host={})",
+                    SFTP_OPEN_TIMEOUT.as_secs(),
+                    host.name
+                ))
+            },
+        )
+        .await?;
+        Ok((sftp, connected))
+    }
+
     /// 执行一条 SSH 命令，收集 stdout 并返回。用于 check_remote_runtime / bootstrap。
     ///
     /// Phase 3 用途：
@@ -760,25 +803,40 @@ async fn connect_session(host: &Host, depth: usize) -> Result<ConnectResult, Ter
         let bastion_handle = bastion_result.handle;
         let mut all_bastions = bastion_result.bastions;
 
-        // 在跳板机 session 上开 direct-tcpip channel 到目标主机（RFC4254 §7）
-        let channel = bastion_handle
-            .channel_open_direct_tcpip(
-                host.hostname.clone(),
-                host.port as u32,
-                "127.0.0.1",
-                0,
-            )
-            .await
-            .map_err(|e| {
+        // 在跳板机 session 上开 direct-tcpip channel 到目标主机（RFC4254 §7，带超时保护）
+        let channel = with_timeout(
+            CONNECT_TIMEOUT,
+            async {
+                bastion_handle
+                    .channel_open_direct_tcpip(
+                        host.hostname.clone(),
+                        host.port as u32,
+                        "127.0.0.1",
+                        0,
+                    )
+                    .await
+                    .map_err(|e| {
+                        TermError::ConnectFailed(format!(
+                            "proxyjump channel_open_direct_tcpip to {}:{} via {}: {e}",
+                            host.hostname, host.port, bastion_host.hostname
+                        ))
+                    })
+            },
+            || {
                 TermError::ConnectFailed(format!(
-                    "proxyjump channel_open_direct_tcpip to {}:{} via {}: {e}",
-                    host.hostname, host.port, bastion_host.hostname
+                    "proxyjump direct-tcpip timed out after {}s to {}:{} via {}",
+                    CONNECT_TIMEOUT.as_secs(),
+                    host.hostname,
+                    host.port,
+                    bastion_host.hostname
                 ))
-            })?;
+            },
+        )
+        .await?;
 
         // channel → stream → connect_stream（在隧道上建目标 SSH session）
         let stream = channel.into_stream();
-        let config = Arc::new(client::Config::default());
+        let config = build_ssh_config();
         // 目标 host key 校验：用目标的 hostname/port/known_hosts/strict
         let (target_handler, rejection) = SshClientHandler::new(
             host.user_known_hosts_files.clone(),
@@ -801,7 +859,14 @@ async fn connect_session(host: &Host, depth: usize) -> Result<ConnectResult, Ter
                             map_connect_err(e, &host.name)
                         }
                     })?;
-                authenticate_session(&mut session, &host.user, &host.identity_files).await?;
+                authenticate_session_with_options(
+                    &mut session,
+                    &host.user,
+                    &host.identity_files,
+                    host.identities_only,
+                    host.identity_agent.as_deref(),
+                )
+                .await?;
                 Ok(session)
             },
             || {
@@ -831,25 +896,20 @@ async fn connect_session(host: &Host, depth: usize) -> Result<ConnectResult, Ter
 
     // ── 直连路径 ──
     let addr = (host.hostname.as_str(), host.port);
-    let config = Arc::new(client::Config::default());
+    let config = build_ssh_config();
     // 构造 handler：传入 known_hosts 路径列表 + strict 模式 + host 信息。
-    // 用 host.hostname（纯 IP/域名）而非 host.name（可能含 "root@" 前缀），
-    // 因为 known_hosts 条目按纯主机名存储（如 "203.0.113.200" 而非 "root@203.0.113.200"）。
     let (handler, rejection) = SshClientHandler::new(
         host.user_known_hosts_files.clone(),
         host.strict_host_key_checking.clone(),
         host.hostname.clone(),
         host.port,
     );
-    // connect + auth 整体加 30s 超时（P1-12）：半开连接上 client::connect 与
-    // authenticate_* 可能永不返回，导致调用方永久挂起。
     let session = with_timeout(
         CONNECT_TIMEOUT,
         async {
             let mut session = client::connect(config, addr, handler)
                 .await
                 .map_err(|e| {
-                    // 若 check_server_key 拒绝，rejection 槽有原因 → 映射为 HostKeyRejected
                     if let Some(reason) = rejection.lock().take() {
                         tracing::warn!(host = %host.name, reason = %reason, "host key rejected");
                         TermError::HostKeyRejected(reason)
@@ -857,7 +917,14 @@ async fn connect_session(host: &Host, depth: usize) -> Result<ConnectResult, Ter
                         map_connect_err(e, &host.name)
                     }
                 })?;
-            authenticate_session(&mut session, &host.user, &host.identity_files).await?;
+            authenticate_session_with_options(
+                &mut session,
+                &host.user,
+                &host.identity_files,
+                host.identities_only,
+                host.identity_agent.as_deref(),
+            )
+            .await?;
             Ok(session)
         },
         || {
@@ -876,30 +943,108 @@ async fn connect_session(host: &Host, depth: usize) -> Result<ConnectResult, Ter
     })
 }
 
+/// 统一构造 russh Client Config：开启内置无锁 keepalive + TCP_NODELAY（C5），
+/// 覆盖直连、ProxyJump 跳板机/目标、`exec_stream`（持久会话 proxy 通道）与 SFTP 连接。
+fn build_ssh_config() -> Arc<client::Config> {
+    Arc::new(client::Config {
+        keepalive_interval: Some(Duration::from_secs(KEEPALIVE_INTERVAL_SECS)),
+        keepalive_max: KEEPALIVE_MAX_MISSES as usize,
+        nodelay: true,
+        ..client::Config::default()
+    })
+}
+
 /// 建立 SSH 连接但不认证（供 bootstrap_host 与 open_session password 路径使用，ADR-0009 / ADR-0017）。
 ///
-/// 与 `connect_session` 的区别：不调用 `authenticate_session`，仅完成 TCP 连接 + host key 校验。
-/// 调用方负责后续认证（可先尝试 key，失败再密码）。
-///
-/// **不支持 ProxyJump**：password 认证场景假设直连目标主机（跳板机认证无法用同一密码复用）。
-/// 如果 host 配置了 proxy_jump，返回 `TermError::InvalidArgument`。
+/// 支持经由 key 认证跳板机的 ProxyJump：先认证跳板机开隧道，仅目标主机保持未认证，
+/// 使 `bootstrap_host` 与 `auth=password` 同样可作用于跳板机后的内网主机。
 pub async fn connect_unauthenticated(host: &Host) -> Result<ConnectResult, TermError> {
-    if host.proxy_jump.is_some() {
-        return Err(TermError::InvalidArgument(
-            "password authentication does not support ProxyJump".to_string(),
-        ));
+    if let Some(pj_str) = &host.proxy_jump {
+        let pj = crate::infrastructure::sshconfig::parse_proxy_jump(pj_str)?;
+        let mut bastion_host = crate::infrastructure::sshconfig::resolve(&pj.host).await?;
+        if let Some(u) = pj.user {
+            bastion_host.user = u;
+        }
+        if let Some(p) = pj.port {
+            bastion_host.port = p;
+        }
+        let bastion_result = Box::pin(connect_session(&bastion_host, 1)).await?;
+        let bastion_handle = bastion_result.handle;
+        let mut all_bastions = bastion_result.bastions;
+        let channel = with_timeout(
+            CONNECT_TIMEOUT,
+            async {
+                bastion_handle
+                    .channel_open_direct_tcpip(
+                        host.hostname.clone(),
+                        host.port as u32,
+                        "127.0.0.1",
+                        0,
+                    )
+                    .await
+                    .map_err(|e| {
+                        TermError::ConnectFailed(format!(
+                            "proxyjump channel_open_direct_tcpip to {}:{} via {}: {e}",
+                            host.hostname, host.port, bastion_host.hostname
+                        ))
+                    })
+            },
+            || {
+                TermError::ConnectFailed(format!(
+                    "proxyjump direct-tcpip timed out after {}s to {}:{} via {}",
+                    CONNECT_TIMEOUT.as_secs(),
+                    host.hostname,
+                    host.port,
+                    bastion_host.hostname
+                ))
+            },
+        )
+        .await?;
+        let stream = channel.into_stream();
+        let config = build_ssh_config();
+        let (target_handler, rejection) = SshClientHandler::new(
+            host.user_known_hosts_files.clone(),
+            host.strict_host_key_checking.clone(),
+            host.hostname.clone(),
+            host.port,
+        );
+        let target_session = with_timeout(
+            CONNECT_TIMEOUT,
+            async {
+                client::connect_stream(config, stream, target_handler)
+                    .await
+                    .map_err(|e| {
+                        if let Some(reason) = rejection.lock().take() {
+                            TermError::HostKeyRejected(reason)
+                        } else {
+                            map_connect_err(e, &host.name)
+                        }
+                    })
+            },
+            || {
+                TermError::ConnectFailed(format!(
+                    "ssh connect (proxyjump) timed out after {}s (host={})",
+                    CONNECT_TIMEOUT.as_secs(),
+                    host.name
+                ))
+            },
+        )
+        .await?;
+        all_bastions.push(bastion_handle);
+        return Ok(ConnectResult {
+            handle: target_session,
+            bastions: all_bastions,
+        });
     }
 
     let addr = (host.hostname.as_str(), host.port);
-    let config = Arc::new(client::Config::default());
+    let config = build_ssh_config();
     let (handler, rejection) = SshClientHandler::new(
         host.user_known_hosts_files.clone(),
         host.strict_host_key_checking.clone(),
         host.hostname.clone(),
         host.port,
     );
-    // 连接阶段加 30s 超时（P1-12）：半开连接上 client::connect 可能永不返回。
-    // 认证由调用方自行执行（本函数不认证）。
     let session = with_timeout(
         CONNECT_TIMEOUT,
         async {
@@ -930,19 +1075,26 @@ pub async fn connect_unauthenticated(host: &Host) -> Result<ConnectResult, TermE
     })
 }
 
-/// 在已连接的 session 上认证（凭据优先级 SSH Agent > IdentityFile > HITL(Phase 6)）。
-///
-/// 1. 尝试 ssh-agent → 成功则跳过 IdentityFile
-/// 2. ssh-agent 失败/不可用 → 遍历 identity_files
-/// 3. 都失败 → Err(AuthFailed)
-///
-/// 返回认证方式（"ssh-agent" / "identity_file"）用于日志。
-pub(crate) async fn authenticate_session(
+/// 在已连接的 session 上认证，遵守 `IdentitiesOnly` 与 `IdentityAgent`（C5）。
+pub(crate) async fn authenticate_session_with_options(
     session: &mut Handle<SshClientHandler>,
     user: &str,
     identity_files: &[PathBuf],
+    identities_only: bool,
+    identity_agent: Option<&str>,
 ) -> Result<&'static str, TermError> {
-    let authed = authenticate_with_agent(session, user).await?;
+    let skip_agent = identity_agent.is_some_and(|a| a.eq_ignore_ascii_case("none"));
+    let allowed_pubkeys = if identities_only && !identity_files.is_empty() {
+        Some(collect_identity_pubkeys(identity_files))
+    } else {
+        None
+    };
+
+    let authed = if skip_agent {
+        false
+    } else {
+        authenticate_with_agent(session, user, identity_agent, allowed_pubkeys.as_deref()).await?
+    };
     let via = if authed {
         "ssh-agent"
     } else {
@@ -957,12 +1109,7 @@ pub(crate) async fn authenticate_session(
     Ok(via)
 }
 
-/// 用密码认证（仅 bootstrap_host 使用，ADR-0009）。
-///
-/// 正常 SSH 认证流程不调用此函数。bootstrap_host 在 key 认证失败后，
-/// 通过 CredentialProvider 获取密码，调用此函数完成一次性密码登录。
-///
-/// 返回 true 表示认证成功，false 表示密码错误（认证拒绝）。
+/// 用密码认证（支持 `password` + PAM `keyboard-interactive` 回退，C5）。
 pub async fn authenticate_with_password(
     session: &mut Handle<SshClientHandler>,
     user: &str,
@@ -972,24 +1119,72 @@ pub async fn authenticate_with_password(
         .authenticate_password(user, password)
         .await
         .map_err(|e| TermError::ChannelError(format!("authenticate_password: {e}")))?;
-    Ok(auth_res.success())
+    if auth_res.success() {
+        return Ok(true);
+    }
+    // 很多 Linux PAM / 加固 sshd 禁用了 `password` 但启用了 `keyboard-interactive`
+    let try_kbd = match &auth_res {
+        russh::client::AuthResult::Failure {
+            remaining_methods, ..
+        } => remaining_methods.contains(&russh::MethodKind::KeyboardInteractive),
+        _ => false,
+    };
+    if !try_kbd {
+        return Ok(false);
+    }
+
+    tracing::debug!(user, "password auth rejected, falling back to keyboard-interactive");
+    let mut kbd = session
+        .authenticate_keyboard_interactive_start(user, None)
+        .await
+        .map_err(|e| TermError::ChannelError(format!("keyboard-interactive start: {e}")))?;
+    // 最多应答 3 轮 info request（防服务器死循环）
+    for _ in 0..3 {
+        match kbd {
+            russh::client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            russh::client::KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            russh::client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let responses: Vec<String> = prompts
+                    .iter()
+                    .map(|p| {
+                        // 无回显或提示含 password/passphrase 时填密码，其余空串
+                        if !p.echo || p.prompt.to_ascii_lowercase().contains("pass") {
+                            password.to_string()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .collect();
+                kbd = session
+                    .authenticate_keyboard_interactive_respond(responses)
+                    .await
+                    .map_err(|e| {
+                        TermError::ChannelError(format!("keyboard-interactive respond: {e}"))
+                    })?;
+            }
+        }
+    }
+    Ok(false)
 }
 
-/// 用 IdentityFile 公钥认证。
+/// 用 IdentityFile 公钥认证（使用 `load_secret_key` 兼容 OpenSSH / PEM RSA / PKCS#8 / EC / PPK，C5）。
 async fn authenticate_with_key(
     session: &mut Handle<SshClientHandler>,
     user: &str,
     key_path: &std::path::Path,
 ) -> Result<bool, TermError> {
-    let key_pair = russh::keys::PrivateKey::read_openssh_file(key_path)
-        .map_err(|e| {
+    let key_pair = russh::keys::load_secret_key(key_path, None).map_err(|e| {
+        if matches!(e, russh::keys::Error::KeyIsEncrypted) {
+            tracing::warn!(
+                ?key_path,
+                "identity file is passphrase-encrypted; load it into ssh-agent (`ssh-add`) to authenticate"
+            );
+        } else {
             tracing::error!(?key_path, error=%e, "failed to read identity file");
-            TermError::AuthFailed
-        })?;
+        }
+        TermError::AuthFailed
+    })?;
 
-    // russh 0.62：authenticate_publickey 需要 PrivateKeyWithHashAlg。
-    // 对 RSA key 需要协商 hash algorithm；对 ed25519 等非 RSA key 传 None。
-    // best_supported_rsa_hash() → Result<Option<Option<HashAlg>>>，双重 flatten 得 Option<HashAlg>。
     let hash_alg = session
         .best_supported_rsa_hash()
         .await
@@ -1005,27 +1200,49 @@ async fn authenticate_with_key(
     Ok(auth_res.success())
 }
 
-/// ssh-agent 认证：连接 agent → 遍历其 identities 逐个尝试。
-///
-/// agent 不可用（Unix `SSH_AUTH_SOCK` 未设 / socket 不存在；Windows named pipe 不存在）
-/// → 返回 `Ok(false)`，由调用方降级到 IdentityFile（不报错）。
+/// 预提取 `IdentityFile` 列表对应的 OpenSSH 公钥字符串，供 `IdentitiesOnly yes` 过滤 agent 密钥。
+fn collect_identity_pubkeys(identity_files: &[PathBuf]) -> Vec<String> {
+    let mut keys = Vec::new();
+    for path in identity_files {
+        let mut pub_os = path.as_os_str().to_os_string();
+        pub_os.push(".pub");
+        if let Ok(content) = std::fs::read_to_string(PathBuf::from(pub_os)) {
+            if let Ok(pk) = russh::keys::PublicKey::from_openssh(content.trim()) {
+                if let Ok(canonical) = pk.to_openssh() {
+                    keys.push(canonical);
+                    continue;
+                }
+            }
+        }
+        if let Ok(sk) = russh::keys::load_secret_key(path, None) {
+            if let Ok(canonical) = sk.public_key().to_openssh() {
+                keys.push(canonical);
+            }
+        }
+    }
+    keys
+}
+
+/// ssh-agent 认证：连接 agent（2s 超时保护）→ 遍历匹配 identities 逐个尝试。
 async fn authenticate_with_agent(
     session: &mut Handle<SshClientHandler>,
     user: &str,
+    identity_agent: Option<&str>,
+    allowed_pubkeys: Option<&[String]>,
 ) -> Result<bool, TermError> {
-    let mut agent = match connect_agent().await {
+    let mut agent = match connect_agent(identity_agent).await {
         Some(a) => a,
         None => return Ok(false),
     };
-    agent_auth_loop(session, user, &mut agent).await
+    agent_auth_loop(session, user, &mut agent, allowed_pubkeys).await
 }
 
 /// 用已连接的 ssh-agent 持有的 identities 逐个尝试公钥/证书认证。
-/// 任一成功返回 true；全部失败/出错返回 false（降级到 IdentityFile）。
 async fn agent_auth_loop<S>(
     session: &mut Handle<SshClientHandler>,
     user: &str,
     agent: &mut AgentClient<S>,
+    allowed_pubkeys: Option<&[String]>,
 ) -> Result<bool, TermError>
 where
     S: AgentStream + Send + Unpin,
@@ -1043,7 +1260,6 @@ where
         return Ok(false);
     }
 
-    // 协商 RSA hash（对非 RSA key 传 None 无影响）
     let hash_alg = session
         .best_supported_rsa_hash()
         .await
@@ -1052,6 +1268,23 @@ where
         .flatten();
 
     for identity in identities {
+        if let Some(allowed) = allowed_pubkeys {
+            let matches = match &identity {
+                AgentIdentity::PublicKey { key, .. } => key
+                    .to_openssh()
+                    .ok()
+                    .is_some_and(|k| allowed.iter().any(|a| a == &k)),
+                AgentIdentity::Certificate { certificate, .. } => {
+                    russh::keys::PublicKey::from(certificate.public_key().clone())
+                        .to_openssh()
+                        .ok()
+                        .is_some_and(|k| allowed.iter().any(|a| a == &k))
+                }
+            };
+            if !matches {
+                continue;
+            }
+        }
         let comment = identity.comment().to_string();
         let result = match identity {
             AgentIdentity::PublicKey { key, .. } => {
@@ -1077,8 +1310,12 @@ where
                 tracing::warn!(
                     comment=%comment,
                     error=%e,
-                    "agent 认证调用出错，继续下一个 identity"
+                    "agent 认证调用出错，停止 agent 尝试"
                 );
+                // 若连接已被 sshd 断开（如 MaxAuthTries），不要在死连接上继续空转
+                if matches!(e, russh::AgentAuthError::Send(_)) {
+                    return Err(TermError::AuthFailed);
+                }
                 continue;
             }
         }
@@ -1088,42 +1325,65 @@ where
     Ok(false)
 }
 
-/// 连接 ssh-agent（Unix 走 `SSH_AUTH_SOCK` UDS）。
-/// 不可用 → None（降级到 IdentityFile）。
+/// 连接 ssh-agent（Unix：优先 `IdentityAgent`，否则 `SSH_AUTH_SOCK`；2s 超时保护）。
 #[cfg(unix)]
-async fn connect_agent() -> Option<AgentClient<tokio::net::UnixStream>> {
-    let sock = match std::env::var("SSH_AUTH_SOCK") {
-        Ok(s) => s,
-        Err(_) => {
-            tracing::info!("ssh-agent 不可用（SSH_AUTH_SOCK 未设），降级到 IdentityFile");
-            return None;
-        }
+async fn connect_agent(identity_agent: Option<&str>) -> Option<AgentClient<tokio::net::UnixStream>> {
+    let sock = match identity_agent {
+        Some(a) if a.eq_ignore_ascii_case("SSH_AUTH_SOCK") => std::env::var("SSH_AUTH_SOCK").ok()?,
+        Some(a) => a.to_string(),
+        None => match std::env::var("SSH_AUTH_SOCK") {
+            Ok(s) if !s.trim().is_empty() => s,
+            _ => {
+                tracing::info!("ssh-agent 不可用（SSH_AUTH_SOCK 未设），降级到 IdentityFile");
+                return None;
+            }
+        },
     };
-    match AgentClient::connect_uds(&sock).await {
-        Ok(agent) => Some(agent),
-        Err(e) => {
-            tracing::info!(error=%e, "ssh-agent 不可用（UDS 连接失败），降级到 IdentityFile");
+    match tokio::time::timeout(Duration::from_secs(2), AgentClient::connect_uds(&sock)).await {
+        Ok(Ok(agent)) => Some(agent),
+        Ok(Err(e)) => {
+            tracing::info!(error=%e, sock=%sock, "ssh-agent 不可用（UDS 连接失败），降级到 IdentityFile");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(sock=%sock, "ssh-agent 连接超时（2s），降级到 IdentityFile");
             None
         }
     }
 }
 
-/// 连接 ssh-agent（Windows 走 named pipe，默认 `\\.\pipe\openssh-ssh-agent`）。
-/// 不可用 → None（降级到 IdentityFile）。
+/// 连接 ssh-agent（Windows：优先 `IdentityAgent` / `SSH_AUTH_SOCK`，默认 `\\.\pipe\openssh-ssh-agent`；2s 超时保护）。
 #[cfg(windows)]
-async fn connect_agent() -> Option<AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>> {
-    connect_agent_pipe(r"\\.\pipe\openssh-ssh-agent").await
+async fn connect_agent(
+    identity_agent: Option<&str>,
+) -> Option<AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>> {
+    let pipe = match identity_agent {
+        Some(a) if a.eq_ignore_ascii_case("SSH_AUTH_SOCK") => std::env::var("SSH_AUTH_SOCK")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".to_string()),
+        Some(a) => a.to_string(),
+        None => std::env::var("SSH_AUTH_SOCK")
+            .ok()
+            .filter(|s| s.starts_with(r"\\.\pipe\"))
+            .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".to_string()),
+    };
+    connect_agent_pipe(&pipe).await
 }
 
-/// 连接指定 named pipe 的 ssh-agent（Windows）。不可用 → None。
+/// 连接指定 named pipe 的 ssh-agent（Windows，2s 超时防 ERROR_PIPE_BUSY 耗光 30s 连接超时）。
 #[cfg(windows)]
 async fn connect_agent_pipe(
     pipe: &str,
 ) -> Option<AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>> {
-    match AgentClient::connect_named_pipe(pipe).await {
-        Ok(agent) => Some(agent),
-        Err(e) => {
-            tracing::info!(error=%e, "ssh-agent 不可用（named pipe 连接失败），降级到 IdentityFile");
+    match tokio::time::timeout(Duration::from_secs(2), AgentClient::connect_named_pipe(pipe)).await {
+        Ok(Ok(agent)) => Some(agent),
+        Ok(Err(e)) => {
+            tracing::info!(error=%e, pipe=%pipe, "ssh-agent 不可用（named pipe 连接失败），降级到 IdentityFile");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(pipe=%pipe, "ssh-agent named pipe 连接超时（2s），降级到 IdentityFile");
             None
         }
     }
@@ -1215,21 +1475,9 @@ where
 /// drop 会断开隧道导致目标 session 立即失活。`close()` 逆序 disconnect 全部跳板机。
 /// 直连时为 None。
 pub struct SshTerminalHandle {
-    /// 读半：read task 独占 `wait()`。用 tokio::sync::Mutex（async-aware，guard 是 Send），
-    /// 允许跨 await 持锁。实际只有 PTY read task 调用，无竞争。
     reader: tokio::sync::Mutex<russh::ChannelReadHalf>,
-    /// 写半：`data_bytes` / `eof` / `window_change` 都是 `&self`，无需 Mutex。
     writer: russh::ChannelWriteHalf<client::Msg>,
-    /// SSH session handle。close() 时 disconnect；SFTP 操作时复用开新 channel。
-    /// 用 Arc 包裹让 keepalive task 持有 clone（Handle 不实现 Clone）。
     session: Arc<tokio::sync::Mutex<Option<Handle<SshClientHandler>>>>,
-    /// keepalive task 句柄。close() / Drop 时 abort 防泄漏。
-    keepalive_task: Mutex<Option<JoinHandle<()>>>,
-    /// 跳板机 session 链（Phase 2 ProxyJump）。从外层到内层。
-    /// `close()` 时逆序 disconnect（先断内层再断外层，与建立顺序相反）。
-    /// 直连时为 None；ProxyJump 时为 `Some(vec![bastion_outer, ..., bastion_inner])`。
-    /// **不为跳板机跑 keepalive**：目标 session 的 keepalive 间接监测隧道活性
-    /// （隧道断 → 目标 stream EOF → 目标 keepalive 失败 → Session::Lost）。
     bastion_sessions: Arc<tokio::sync::Mutex<Option<Vec<Handle<SshClientHandler>>>>>,
 }
 
@@ -1239,23 +1487,18 @@ impl SshTerminalHandle {
         session: Handle<SshClientHandler>,
         bastions: Vec<Handle<SshClientHandler>>,
     ) -> Self {
+        // Keepalive 已全面托管给 russh 内置 client::Config::{keepalive_interval, keepalive_max}
+        // （无锁、覆盖 window-blocked / exec_stream / 跳板机，不再需要跨 await 持锁的手动 ping 任务）。
         let (reader, writer) = channel.split();
         let session = Arc::new(tokio::sync::Mutex::new(Some(session)));
         let bastion_sessions = Arc::new(tokio::sync::Mutex::new(
             if bastions.is_empty() { None } else { Some(bastions) },
         ));
 
-        // spawn keepalive task：定期 send_ping 检测连接活性（§7.4 Phase 1）
-        let ka_session = Arc::clone(&session);
-        let keepalive_task = tokio::spawn(async move {
-            keepalive_loop(ka_session).await;
-        });
-
         Self {
             reader: tokio::sync::Mutex::new(reader),
             writer,
             session,
-            keepalive_task: Mutex::new(Some(keepalive_task)),
             bastion_sessions,
         }
     }
@@ -1331,45 +1574,57 @@ impl SshTerminalHandle {
             .await?
         };
 
-        channel
-            .exec(true, command)
-            .await
-            .map_err(|e| TermError::ChannelError(format!("channel.exec: {e}")))?;
+        with_timeout(
+            EXEC_TIMEOUT,
+            async {
+                channel
+                    .exec(true, command)
+                    .await
+                    .map_err(|e| TermError::ChannelError(format!("channel.exec: {e}")))?;
 
-        let mut stdout = Vec::new();
-        let mut exit_code: Option<u32> = None;
-        loop {
-            match channel.wait().await {
-                Some(ChannelMsg::Data { data }) => {
-                    stdout.extend_from_slice(&data);
+                let mut stdout = Vec::new();
+                let mut exit_code: Option<u32> = None;
+                loop {
+                    match channel.wait().await {
+                        Some(ChannelMsg::Data { data }) => {
+                            stdout.extend_from_slice(&data);
+                        }
+                        Some(ChannelMsg::ExtendedData { data, ext }) => {
+                            tracing::debug!(ext, len = data.len(), "ssh exec stderr (discarded)");
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status }) => {
+                            exit_code = Some(exit_status);
+                        }
+                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                        Some(_) => continue,
+                    }
                 }
-                Some(ChannelMsg::ExtendedData { data, ext }) => {
-                    tracing::debug!(ext, len = data.len(), "ssh exec stderr (discarded)");
-                }
-                Some(ChannelMsg::ExitStatus { exit_status }) => {
-                    exit_code = Some(exit_status);
-                }
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                Some(_) => continue,
-            }
-        }
 
-        let _ = channel.eof().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), channel.eof()).await;
 
-        let stdout = String::from_utf8_lossy(&stdout).into_owned();
-        match exit_code {
-            Some(0) => {
-                tracing::debug!(stdout_len = stdout.len(), "ssh handle exec: complete (exit 0)");
-                Ok(stdout)
-            }
-            Some(code) => Err(TermError::ChannelError(format!(
-                "command exited with code {code}"
-            ))),
-            None => {
-                tracing::warn!("ssh handle exec: channel closed without ExitStatus, treating as success");
-                Ok(stdout)
-            }
-        }
+                let stdout = String::from_utf8_lossy(&stdout).into_owned();
+                match exit_code {
+                    Some(0) => {
+                        tracing::debug!(stdout_len = stdout.len(), "ssh handle exec: complete (exit 0)");
+                        Ok(stdout)
+                    }
+                    Some(code) => Err(TermError::ChannelError(format!(
+                        "command exited with code {code}"
+                    ))),
+                    None => {
+                        tracing::warn!("ssh handle exec: channel closed without ExitStatus, treating as success");
+                        Ok(stdout)
+                    }
+                }
+            },
+            || {
+                TermError::OperationTimeout {
+                    operation: "ssh_handle.exec".into(),
+                    session_id: None,
+                }
+            },
+        )
+        .await
     }
 }
 
@@ -1425,41 +1680,44 @@ impl TerminalHandle for SshTerminalHandle {
     }
 
     async fn resize(&self, size: PtySize) -> Result<(), TermError> {
-        // russh 0.62 的 window_change 参数顺序为 (cols, rows)：col_width 在前，
-        // row_height 在后（与 request_pty 一致，勿传反）。
-        self.writer
-            .window_change(size.cols as u32, size.rows as u32, 0, 0)
-            .await
-            .map_err(|e| TermError::ChannelError(format!("resize: {e}")))
+        // russh 0.62 的 window_change 参数顺序为 (cols, rows)：col_width 在前，row_height 在后
+        with_timeout(
+            PTY_WRITE_TIMEOUT,
+            async {
+                self.writer
+                    .window_change(size.cols as u32, size.rows as u32, 0, 0)
+                    .await
+                    .map_err(|e| TermError::ChannelError(format!("resize: {e}")))
+            },
+            || TermError::ChannelError("resize timed out".into()),
+        )
+        .await
     }
 
     async fn close(&self) -> Result<(), TermError> {
-        // 0. abort keepalive task（防泄漏）
-        if let Some(task) = self.keepalive_task.lock().take() {
-            task.abort();
-        }
-
-        // 1. channel eof（writer 的 &self 方法，无需 take）
-        let _ = self.writer.eof().await;
+        const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+        // 1. channel eof（有界，防止半开连接上阻塞关闭）
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.writer.eof()).await;
 
         // 2. session disconnect（take 出来再 await，避免跨 await 持锁）
-        // Phase 1：session 改 tokio::sync::Mutex，需 .await 取锁。
         let session = self.session.lock().await.take();
         if let Some(session) = session {
-            let _ = session
-                .disconnect(Disconnect::ByApplication, "termbridge close", "en")
-                .await;
+            let _ = tokio::time::timeout(
+                CLOSE_TIMEOUT,
+                session.disconnect(Disconnect::ByApplication, "termbridge close", "en"),
+            )
+            .await;
         }
 
-        // 3. 跳板机 session 链 disconnect（Phase 2 ProxyJump）
-        // 逆序 disconnect：先断内层（离目标最近的跳板机）再断外层，
-        // 与建立顺序相反，确保每一层断开时其外层隧道仍可用以传递 disconnect 报文。
+        // 3. 跳板机 session 链逆序 disconnect（Phase 2 ProxyJump）
         let bastions = self.bastion_sessions.lock().await.take();
         if let Some(bastions) = bastions {
             for bs in bastions.into_iter().rev() {
-                let _ = bs
-                    .disconnect(Disconnect::ByApplication, "termbridge close bastion", "en")
-                    .await;
+                let _ = tokio::time::timeout(
+                    CLOSE_TIMEOUT,
+                    bs.disconnect(Disconnect::ByApplication, "termbridge close bastion", "en"),
+                )
+                .await;
             }
         }
         Ok(())
@@ -1467,76 +1725,6 @@ impl TerminalHandle for SshTerminalHandle {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
-    }
-}
-
-impl Drop for SshTerminalHandle {
-    fn drop(&mut self) {
-        // 兜底：drop 时若 keepalive task 还在，abort 掉防泄漏
-        if let Some(task) = self.keepalive_task.lock().take() {
-            task.abort();
-        }
-    }
-}
-
-// ───────────────────────────────────────────────────────────────────────────
-// keepalive task（§7.4 Phase 1）
-// ───────────────────────────────────────────────────────────────────────────
-
-/// keepalive 循环：每 `KEEPALIVE_INTERVAL_SECS` 秒发 `send_ping`（等 reply）。
-///
-/// - ping 在 `KEEPALIVE_INTERVAL_SECS` 内返回 Ok → 连接健康，重置 miss 计数
-/// - ping 超时 / 返回 Err → miss +1
-/// - 连续 `KEEPALIVE_MAX_MISSES` 次 miss → take session 并 disconnect，
-///   PTY read task 随后检测到 EOF → Session 置 Lost
-///
-/// SSH 标准 keepalive 机制（等价 OpenSSH `ServerAliveInterval`）：10s 间隔 + 3 次
-/// 上限解决半开 socket / NAT 超时问题；10s 开销可忽略且远低于常见 NAT 空闲超时，
-/// 连续 3 次 miss 才断开，短暂丢包不会误杀。
-async fn keepalive_loop(session: Arc<tokio::sync::Mutex<Option<Handle<SshClientHandler>>>>) {
-    let mut misses: u32 = 0;
-    loop {
-        tokio::time::sleep(Duration::from_secs(KEEPALIVE_INTERVAL_SECS)).await;
-
-        // 锁 session 取引用，发 ping（持锁期间 await；ping 正常时毫秒级返回）
-        let result = {
-            let guard = session.lock().await;
-            match guard.as_ref() {
-                Some(s) => tokio::time::timeout(
-                    Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
-                    s.send_ping(),
-                )
-                .await,
-                None => break, // session 已 take（close 过），退出
-            }
-        }; // guard 在此释放
-
-        let ok = match result {
-            Ok(Ok(_)) => true,
-            Ok(Err(_)) => false,
-            Err(_) => false, // timeout
-        };
-
-        if ok {
-            misses = 0;
-        } else {
-            misses += 1;
-            tracing::warn!(misses, max = KEEPALIVE_MAX_MISSES, "keepalive ping 失败/超时");
-            if misses >= KEEPALIVE_MAX_MISSES {
-                tracing::warn!(
-                    misses,
-                    max = KEEPALIVE_MAX_MISSES,
-                    "keepalive 连续无响应达到上限，断开 session"
-                );
-                // take session 并 disconnect，触发 PTY read task 检测 EOF → Session::Lost
-                if let Some(s) = session.lock().await.take() {
-                    let _ = s
-                        .disconnect(Disconnect::ByApplication, "keepalive timeout", "en")
-                        .await;
-                }
-                break;
-            }
-        }
     }
 }
 
@@ -1769,7 +1957,7 @@ mod tests {
         // SSH_AUTH_SOCK 指向不存在的 socket → connect_uds 失败 → None（降级到 IdentityFile）
         let saved = std::env::var_os("SSH_AUTH_SOCK");
         std::env::set_var("SSH_AUTH_SOCK", "/tmp/termbridge_nonexistent_agent_sock");
-        let agent = connect_agent().await;
+        let agent = connect_agent(None).await;
         assert!(agent.is_none(), "bogus SSH_AUTH_SOCK 应返回 None 以降级");
         match saved {
             Some(v) => std::env::set_var("SSH_AUTH_SOCK", v),

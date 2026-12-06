@@ -65,14 +65,18 @@ pub fn strip_control_sequences(input: &[u8]) -> Vec<u8> {
 
             match next {
                 // CSI: ESC [ ... <final byte 0x40-0x7E>
-                b'[' => {
-                    if let Some(consumed) = consume_csi(&input[i + 2..]) {
-                        i += 2 + consumed;
-                    } else {
-                        // 不完整的 CSI（到末尾仍未找到 final byte）：跳过剩余
+                b'[' => match consume_csi(&input[i + 2..]) {
+                    CsiOutcome::Complete(consumed) => i += 2 + consumed,
+                    CsiOutcome::Incomplete => {
+                        // 真正的末尾截断：跳过剩余
                         i = input.len();
                     }
-                }
+                    CsiOutcome::Malformed(consumed) => {
+                        // 畸形 CSI（中间出现非法字节如 \n / ESC / 非 ASCII）：只丢弃坏的 CSI 前缀，
+                        // 从非法字节处恢复正文扫描，绝不吞掉后续全部输出（C2）
+                        i += 2 + consumed;
+                    }
+                },
                 // OSC: ESC ] ... <BEL 或 ST>
                 b']' => {
                     i += 2 + consume_string_terminator(&input[i + 2..], b'\x07');
@@ -136,7 +140,17 @@ pub fn strip_control_sequences(input: &[u8]) -> Vec<u8> {
 ///
 /// 返回 `Some(n)` 表示消费了 n 字节并找到 final byte；
 /// 返回 `None` 表示到末尾仍未找到 final byte（不完整序列）。
-fn consume_csi(rest: &[u8]) -> Option<usize> {
+/// CSI 消费结果（区分完整 / 末尾截断 / 畸形，防止畸形 CSI 吞掉后续全部正文）。
+enum CsiOutcome {
+    /// 合法完整序列（包含 final byte 的长度）
+    Complete(usize),
+    /// 到达缓冲区末尾尚未出现 final byte（可能跨页截断）
+    Incomplete,
+    /// 序列中途遇到非法字节（偏移即该非法字节，调用方应从此处恢复正文扫描）
+    Malformed(usize),
+}
+
+fn consume_csi(rest: &[u8]) -> CsiOutcome {
     let mut i = 0;
     // parameter bytes (0x30-0x3F)
     while i < rest.len() && (0x30..=0x3F).contains(&rest[i]) {
@@ -148,10 +162,11 @@ fn consume_csi(rest: &[u8]) -> Option<usize> {
     }
     // final byte (0x40-0x7E)
     if i < rest.len() && (0x40..=0x7E).contains(&rest[i]) {
-        i += 1;
-        Some(i)
+        CsiOutcome::Complete(i + 1)
+    } else if i >= rest.len() {
+        CsiOutcome::Incomplete
     } else {
-        None
+        CsiOutcome::Malformed(i)
     }
 }
 
@@ -278,7 +293,10 @@ fn sequence_end(input: &[u8], esc: usize) -> Option<usize> {
     }
     match input[esc + 1] {
         // CSI: ESC [ params intermediates final
-        b'[' => consume_csi(&input[esc + 2..]).map(|n| esc + 2 + n),
+        b'[' => match consume_csi(&input[esc + 2..]) {
+            CsiOutcome::Complete(n) | CsiOutcome::Malformed(n) => Some(esc + 2 + n),
+            CsiOutcome::Incomplete => None,
+        },
         // 字符串型：OSC(BEL 或 ST) / DCS / APC / PM / SOS(ST)
         b']' => consume_string_until(&input[esc + 2..], b'\x07').map(|n| esc + 2 + n),
         b'P' | b'_' | b'^' | b'X' => {
@@ -552,5 +570,13 @@ mod tests {
         let input = b"\x1b]7;file://host/home/user\x07\x1b[?2004huser@host:~$ \x1b[?2004lls\r\nfile1.txt  file2.txt\r\n\x1b]7;file://host/home/user\x07\x1b[?2004huser@host:~$ \x1b[?2004l";
         let out = strip_control_sequences(input);
         assert_eq!(out, b"user@host:~$ ls\r\nfile1.txt  file2.txt\r\nuser@host:~$ ");
+    }
+
+    #[test]
+    fn malformed_csi_preserves_following_text() {
+        // 非法字节（如 0x0a 换行）中断 CSI：不能吞掉后续正常文本
+        let input = b"before\x1b[12\nafter";
+        let out = strip_control_sequences(input);
+        assert_eq!(out, b"before\nafter");
     }
 }

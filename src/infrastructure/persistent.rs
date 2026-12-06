@@ -45,6 +45,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::prelude::*;
 use bytes::Bytes;
+use dashmap::DashMap;
 use parking_lot::Mutex as ParkingMutex;
 use russh::client;
 use russh::ChannelMsg;
@@ -57,7 +58,7 @@ use crate::infrastructure::daemon_proto::{
     self, events, from_value, methods, ControlKey as ProtoControlKey, ErrorDetail, Event,
     PtySize as ProtoPtySize, ReadResult, Response, SessionInfo, BUILD_VERSION, PROTOCOL_VERSION,
 };
-use crate::infrastructure::ssh::{SshProvider, SshTerminalHandle};
+use crate::infrastructure::ssh::SshProvider;
 
 // ───────────────────────────────────────────────────────────────────────────
 // 类型别名：SSH channel 读写半（与 ssh.rs exec_stream 返回类型一致）
@@ -78,6 +79,7 @@ type ReadHalf = russh::ChannelReadHalf;
 /// - `Stopped`：二进制已部署且版本一致，但 daemon 进程未运行（`pgrep` 无输出）
 /// - `Running`：daemon 进程已在运行（`pgrep` 有输出）
 #[derive(Debug)]
+#[allow(dead_code)]
 enum RemoteRuntimeState {
     Missing,
     NeedsUpgrade,
@@ -148,8 +150,6 @@ pub struct RemoteDaemonRestartReport {
 /// （insert/remove/push/try_send），不跨 await，同步锁更高效且 `subscribe_pty_data`
 /// 可在同步上下文调用。
 struct DaemonClientInner {
-    /// SSH proxy 写半。call() 写 Request 到此。
-    write: TokioMutex<WriteHalf>,
     /// 等待响应的请求表：id → oneshot::Sender。reader task 收 Response 后取出发送。
     pending: ParkingMutex<HashMap<u64, oneshot::Sender<Response>>>,
     /// pty_data 订阅者列表。reader task 解码 pty_data 后推入所有 subscriber。
@@ -175,13 +175,25 @@ struct DaemonClientInner {
 /// 通过 `SshProvider::exec_stream("agentd proxy --sock <path>")` 获取双向字节流，
 /// 在其上跑 length-prefixed JSON RPC 协议（daemon_proto）。
 ///
-/// reader task 独占 read_half，循环 `read_msg` 分发 Response（按 id 匹配 pending）
-/// 与 Event（pty_data → mpsc，pty_exit/session_lost → broadcast）。
-///
-/// call() 写 Request 到 write_half（`Arc<TokioMutex<WriteHalf>>` 共享），await oneshot。
+/// 注意所有权拓扑（防 P0-5 Arc 循环引用）：
+/// `write` 与 `reader_task` 必须留在外层 `DaemonClient` 而不能放进 `DaemonClientInner`
+/// （`reader_loop` 持有 `Arc<DaemonClientInner>`）。当最后一个 `Arc<DaemonClient>` drop
+/// 时，`Drop` 释放 `write`（关闭 SSH channel stdin → 远端 `agentd proxy` 见 EOF 退出）
+/// 并 `abort` `reader_task`，彻底回收 SSH 连接与远端进程。
 pub struct DaemonClient {
     inner: Arc<DaemonClientInner>,
+    /// SSH proxy 写半。call() 写 Request 到此；Drop 时释放关闭 channel stdin。
+    write: TokioMutex<WriteHalf>,
+    /// reader_loop 后台任务句柄；Drop 时 abort，避免泄漏。
+    reader_task: tokio::task::JoinHandle<()>,
     next_id: AtomicU64,
+}
+
+impl Drop for DaemonClient {
+    fn drop(&mut self) {
+        self.inner.closed.store(true, Ordering::Relaxed);
+        self.reader_task.abort();
+    }
 }
 
 impl DaemonClient {
@@ -196,8 +208,8 @@ impl DaemonClient {
         socket_path: &str,
     ) -> Result<Arc<Self>, TermError> {
         let cmd = format!(
-            "~/.local/share/termbridge/termbridge-agentd proxy --sock {}",
-            socket_path
+            "sh -c '\"$HOME/.local/share/termbridge/termbridge-agentd\" proxy --sock {}'",
+            shell_single_quote(socket_path)
         );
         tracing::info!(host = %host.name, socket_path, "daemon proxy connecting");
 
@@ -205,7 +217,6 @@ impl DaemonClient {
 
         let (event_tx, _) = broadcast::channel(64);
         let inner = Arc::new(DaemonClientInner {
-            write: TokioMutex::new(write_half),
             pending: ParkingMutex::new(HashMap::new()),
             pty_data_subscribers: ParkingMutex::new(Vec::new()),
             event_tx,
@@ -215,12 +226,14 @@ impl DaemonClient {
 
         // spawn reader task：独占 read_half，分发 Response / Event
         let reader_inner = Arc::clone(&inner);
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             reader_loop(read_half, reader_inner).await;
         });
 
         let client = Arc::new(Self {
             inner,
+            write: TokioMutex::new(write_half),
+            reader_task,
             next_id: AtomicU64::new(1),
         });
 
@@ -299,7 +312,7 @@ impl DaemonClient {
         // 写入 Request（失败则清理 pending）
         // ChannelWriteHalf 不实现 AsyncWrite，用 data_bytes 发送 encode 后的字节
         {
-            let w = self.inner.write.lock().await;
+            let w = self.write.lock().await;
             let buf = daemon_proto::encode(&request);
             if let Err(e) = w.data_bytes(Bytes::from(buf)).await {
                 self.inner.pending.lock().remove(&id);
@@ -519,6 +532,10 @@ async fn reader_loop(mut read_half: ReadHalf, inner: Arc<DaemonClientInner>) {
                 }
             }
         }
+        // 大帧（如 attach 快照）处理完后释放多余峰值容量，避免常驻 ~14MB
+        if buffer.is_empty() && buffer.capacity() > 1024 * 1024 {
+            buffer = Vec::new();
+        }
 
         // 读更多数据
         match read_half.wait().await {
@@ -630,8 +647,16 @@ async fn handle_event(ev: &Event, inner: &Arc<DaemonClientInner>) {
                         let bytes = Bytes::from(bytes);
                         let subs = inner.pty_data_subscribers.lock();
                         for tx in subs.iter() {
-                            // try_send：channel 满时丢弃，不阻塞 reader task
-                            let _ = tx.try_send(bytes.clone());
+                            // try_send：channel 满时不阻塞 reader task，但记录丢弃告警
+                            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                                tx.try_send(bytes.clone())
+                            {
+                                tracing::warn!(
+                                    session_id = %ev.session_id,
+                                    dropped_bytes = bytes.len(),
+                                    "pty_data subscriber channel full, chunk dropped"
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -702,14 +727,19 @@ impl PersistentTerminalHandle {
 
     /// detach：调 daemon.session_detach（远端 PTY 保活），不调 session_close。
     /// 调用后 handle 应被 drop，daemon 侧 session 转 Detached，供后续 attach 重连。
-    /// 幂等：已 closed/detached 直接返回。
+    /// 幂等：已 closed/detached 直接返回；若 RPC 失败则回滚 closed 标志，允许调用方重试或 close。
     pub async fn detach(&self) -> Result<(), TermError> {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        self.daemon
+        let res = self
+            .daemon
             .session_detach(&self.remote_session_id)
-            .await
+            .await;
+        if res.is_err() {
+            self.closed.store(false, Ordering::SeqCst);
+        }
+        res
     }
 }
 
@@ -730,7 +760,9 @@ impl TerminalHandle for PersistentTerminalHandle {
         let mut pty_rx = self.pty_data_rx.lock().await;
         let mut ev_rx = self.event_rx.lock().await;
         loop {
+            // biased：pty_data 优先于 pty_exit/session_lost，确保命令退出前排空所有尾部输出
             tokio::select! {
+                biased;
                 msg = pty_rx.recv() => {
                     match msg {
                         Some(bytes) => return Ok(Some(bytes)),
@@ -740,9 +772,13 @@ impl TerminalHandle for PersistentTerminalHandle {
                 ev = ev_rx.recv() => {
                     match ev {
                         Ok(e) => {
-                            if e.event == events::PTY_EXIT
-                                || e.event == events::SESSION_LOST
+                            if (e.event == events::PTY_EXIT || e.event == events::SESSION_LOST)
+                                && (e.session_id.is_empty() || e.session_id == self.remote_session_id)
                             {
+                                // 返回 EOF 前再尝试排空已入队的尾部 pty_data
+                                if let Ok(tail) = pty_rx.try_recv() {
+                                    return Ok(Some(tail));
+                                }
                                 return Ok(None);
                             }
                             // 其他事件继续等待
@@ -752,6 +788,9 @@ impl TerminalHandle for PersistentTerminalHandle {
                             continue;
                         }
                         Err(broadcast::error::RecvError::Closed) => {
+                            if let Ok(tail) = pty_rx.try_recv() {
+                                return Ok(Some(tail));
+                            }
                             // broadcast 关闭（DaemonClient 已 drop）→ EOF
                             return Ok(None);
                         }
@@ -781,13 +820,18 @@ impl TerminalHandle for PersistentTerminalHandle {
     }
 
     async fn close(&self) -> Result<(), TermError> {
-        // 幂等：已关闭直接返回
+        // 幂等：已关闭直接返回；RPC 失败则复位，允许重试
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        self.daemon
+        let res = self
+            .daemon
             .session_close(&self.remote_session_id)
-            .await
+            .await;
+        if res.is_err() {
+            self.closed.store(false, Ordering::SeqCst);
+        }
+        res
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -806,11 +850,30 @@ impl TerminalHandle for PersistentTerminalHandle {
 ///   bootstrap_daemon → DaemonClient::connect → session_create）
 pub struct PersistentProvider {
     ssh: SshProvider,
+    /// 按 host 串行化 check/deploy/stop/bootstrap，防止并发 open_session(persistent=true)
+    /// 在同一主机上互相覆盖临时二进制或错杀刚升级的新 daemon。
+    host_locks: DashMap<String, Arc<TokioMutex<()>>>,
 }
 
 impl PersistentProvider {
     pub fn new(ssh: SshProvider) -> Self {
-        Self { ssh }
+        Self {
+            ssh,
+            host_locks: DashMap::new(),
+        }
+    }
+
+    /// 暴露底层 SshProvider（供 SessionManager 在 persistent 会话上执行 SFTP / detect_remote_env）。
+    pub fn ssh(&self) -> &SshProvider {
+        &self.ssh
+    }
+
+    fn host_lock(&self, host: &Host) -> Arc<TokioMutex<()>> {
+        let key = format!("{}:{}@{}", host.user, host.port, host.hostname);
+        self.host_locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(TokioMutex::new(())))
+            .clone()
     }
 }
 
@@ -853,63 +916,59 @@ impl TerminalProvider for PersistentProvider {
             "opening persistent session"
         );
 
-        // 1. 检查远端 runtime 状态
-        let probe = self.check_remote_runtime(host).await?;
-        if matches!(
-            probe.state,
-            RemoteRuntimeState::Missing | RemoteRuntimeState::NeedsUpgrade
-        ) {
-            let old_build = probe.remote_build.clone().unwrap_or_else(|| "?".into());
-            tracing::info!(host = %host.name, "remote runtime missing or outdated, deploying");
-            self.deploy_runtime(host).await?;
+        // 1 + 2. 在 per-host 锁保护下完成 check / deploy / stop / bootstrap，
+        // 避免并发 open_session(persistent=true) 互相破坏部署或双 spawn daemon。
+        let socket_path = {
+            let lock = self.host_lock(host);
+            let _guard = lock.lock().await;
 
-            // 升级部署（NeedsUpgrade）语义：mv -f 原子替换只换磁盘上的二进制，
-            // 旧 daemon 进程仍在内存里跑旧版本、继续服务——必须先停掉它，下面的
-            // bootstrap_daemon 才会以新二进制 spawn 全新 serve 进程，升级在同一次
-            // open 流程内生效。state == Missing（首次部署）时远端从未有过 daemon，
-            // 无需 stop。
-            //
-            // 注意：stop 失败会让本次 open 显式失败（宁可报错也不静默跑旧版本）。
-            // 此时 version 文件已写入新 build，后续 open 不会再触发升级路径，
-            // 须调用 restart_remote_daemon 工具显式重启使升级生效。
-            // 另：停 daemon 会让本 MCP 进程内所有连到该 daemon 的 session 变
-            // Lost（proxy channel 断开）——升级语义本身即如此。
-            if should_stop_daemon_after_deploy(&probe.state) {
-                match self.stop_remote_daemon(host).await? {
-                    RemoteDaemonStopResult::Stopped { pid, forced } => {
-                        tracing::info!(
-                            host = %host.name,
-                            from = %old_build,
-                            to = BUILD_VERSION,
-                            pid,
-                            forced,
-                            "agentd 已升级 {old_build}→{BUILD_VERSION}，旧 daemon（pid {pid}）已停止，bootstrap 将启动新 daemon"
-                        );
-                    }
-                    RemoteDaemonStopResult::NotRunning { reason } => {
-                        tracing::info!(
-                            host = %host.name,
-                            from = %old_build,
-                            to = BUILD_VERSION,
-                            reason,
-                            "agentd 已升级 {old_build}→{BUILD_VERSION}，旧 daemon 未在运行，跳过停止"
-                        );
+            let probe = self.check_remote_runtime(host).await?;
+            if matches!(
+                probe.state,
+                RemoteRuntimeState::Missing | RemoteRuntimeState::NeedsUpgrade
+            ) {
+                let old_build = probe.remote_build.clone().unwrap_or_else(|| "?".into());
+                tracing::info!(host = %host.name, "remote runtime missing or outdated, deploying");
+                self.deploy_runtime(host).await?;
+
+                if should_stop_daemon_after_deploy(&probe.state) {
+                    match self.stop_remote_daemon(host).await? {
+                        RemoteDaemonStopResult::Stopped { pid, forced } => {
+                            tracing::info!(
+                                host = %host.name,
+                                from = %old_build,
+                                to = BUILD_VERSION,
+                                pid,
+                                forced,
+                                "agentd 已升级 {old_build}→{BUILD_VERSION}，旧 daemon（pid {pid}）已停止，bootstrap 将启动新 daemon"
+                            );
+                        }
+                        RemoteDaemonStopResult::NotRunning { reason } => {
+                            tracing::info!(
+                                host = %host.name,
+                                from = %old_build,
+                                to = BUILD_VERSION,
+                                reason,
+                                "agentd 已升级 {old_build}→{BUILD_VERSION}，旧 daemon 未在运行，跳过停止"
+                            );
+                        }
                     }
                 }
             }
-        }
 
-        // 2. bootstrap daemon（幂等：已运行则返回现有 socket）
-        let socket_path = self.bootstrap_daemon(host).await?.socket;
+            // bootstrap daemon（幂等：已运行则返回现有 socket）
+            self.bootstrap_daemon(host).await?.socket
+        };
         tracing::info!(host = %host.name, socket_path, "daemon bootstrapped");
 
         // 3. 连接 daemon + hello 握手
         let daemon = DaemonClient::connect(&self.ssh, host, &socket_path).await?;
 
-        // 4. 创建 session
+        // 4. 创建 session（"auto" 让远端 daemon 自动选择 $SHELL → /bin/bash → /bin/sh，
+        //    兼容 Alpine / NixOS / BusyBox 等无 /bin/bash 环境）
         let remote_session_id = daemon
             .session_create(
-                "/bin/bash",
+                "auto",
                 None,
                 request.pty_size.into(),
                 request.name.as_deref(),
@@ -953,9 +1012,6 @@ impl TerminalProvider for PersistentProvider {
 // ───────────────────────────────────────────────────────────────────────────
 
 impl PersistentProvider {
-    /// 远端路径约定（ADR-0004 §2）
-    const REMOTE_BIN: &'static str = "~/.local/share/termbridge/termbridge-agentd";
-    const REMOTE_VERSION: &'static str = "~/.local/share/termbridge/agentd.version";
     /// 远端 daemon pid 文件：agentd/src/main.rs `default_pid_path()` 固定写
     /// `$HOME/.local/share/termbridge/agentd.pid`（与 socket 不同，不受
     /// XDG_RUNTIME_DIR 影响）。bootstrap spawn serve 时写入。
@@ -1020,46 +1076,36 @@ impl PersistentProvider {
         Ok(handle)
     }
 
-    /// 探测远端 runtime 状态。
+    /// 探测远端 runtime 状态（单次 POSIX `sh -c` 往返，透传 SSH 连接/认证错误）。
     ///
-    /// 1. `test -x <bin> && cat <version>` → 失败 = Missing；成功后比对 version
-    ///    文件的 build 字段与客户端 BUILD_VERSION，不一致/无法解析 = NeedsUpgrade
-    /// 2. `pgrep -f termbridge-agentd` → 有输出 = Running；无输出/失败 = Stopped
-    ///
-    /// 返回 `RemoteRuntimeProbe`：状态 + version 文件中的旧 build（升级日志 /
-    /// restart 报告的 version_before 用；Missing 或内容无法解析时为 None）。
+    /// - 远端不存在可执行二进制或 version 文件 → `Missing`
+    /// - version 文件 build 与客户端 `BUILD_VERSION` 不一致 → `NeedsUpgrade`
+    /// - 版本一致 → `Stopped`（由后续幂等 `bootstrap_daemon` 决定复用或启动，省去多余 `pgrep` 往返）
     async fn check_remote_runtime(&self, host: &Host) -> Result<RemoteRuntimeProbe, TermError> {
-        // 1. 检查二进制 + version 文件
-        let version_out = match self
-            .ssh
-            .exec(
-                host,
-                &format!(
-                    "test -x {} && cat {}",
-                    Self::REMOTE_BIN,
-                    Self::REMOTE_VERSION
-                ),
-            )
-            .await
-        {
-            Ok(out) => out,
-            Err(_) => {
-                tracing::info!(host = %host.name, "remote runtime: missing (binary/version not found)");
-                return Ok(RemoteRuntimeProbe {
-                    state: RemoteRuntimeState::Missing,
-                    remote_build: None,
-                });
-            }
-        };
+        const MISSING_MARKER: &str = "__TB_RUNTIME_MISSING__";
+        // 用 sh -c 保证 fish/csh/tcsh 登录 shell 兼容，且命令恒 exit 0，
+        // 从而让 ssh.exec 的 Err 严格反映 SSH 连接/认证故障而非"文件不存在"。
+        let probe_cmd = format!(
+            "sh -c 'if [ -x \"$HOME/.local/share/termbridge/termbridge-agentd\" ] && \
+             [ -r \"$HOME/.local/share/termbridge/agentd.version\" ]; then \
+             cat \"$HOME/.local/share/termbridge/agentd.version\"; \
+             else echo {MISSING_MARKER}; fi'"
+        );
+        let version_out = self.ssh.exec(host, &probe_cmd).await?;
+        if version_out.trim() == MISSING_MARKER {
+            tracing::info!(host = %host.name, "remote runtime: missing (binary/version not found)");
+            return Ok(RemoteRuntimeProbe {
+                state: RemoteRuntimeState::Missing,
+                remote_build: None,
+            });
+        }
 
-        // 2. 版本比对：远端 build 与客户端 BUILD_VERSION 不一致（或 version 文件
-        //    内容无法解析）→ NeedsUpgrade，由调用方重新部署。早期实现只检查文件
-        //    存在性，远端 agentd 版本落后时永远不会升级。
         let remote_build = parse_remote_build(&version_out);
         if remote_build.as_deref() != Some(BUILD_VERSION) {
             tracing::info!(
                 host = %host.name,
                 remote_build = ?remote_build,
+                expected = BUILD_VERSION,
                 "remote runtime: version mismatch/unknown, needs upgrade"
             );
             return Ok(RemoteRuntimeProbe {
@@ -1068,60 +1114,66 @@ impl PersistentProvider {
             });
         }
 
-        // 3. 检查 daemon 进程是否运行
-        let pgrep = self.ssh.exec(host, "pgrep -f termbridge-agentd").await;
-        let running = matches!(pgrep, Ok(out) if !out.trim().is_empty());
-        if running {
-            tracing::info!(host = %host.name, "remote runtime: running");
-            Ok(RemoteRuntimeProbe {
-                state: RemoteRuntimeState::Running,
-                remote_build,
-            })
-        } else {
-            tracing::info!(host = %host.name, "remote runtime: stopped");
-            Ok(RemoteRuntimeProbe {
-                state: RemoteRuntimeState::Stopped,
-                remote_build,
-            })
-        }
+        tracing::info!(host = %host.name, build = BUILD_VERSION, "remote runtime: up to date");
+        Ok(RemoteRuntimeProbe {
+            state: RemoteRuntimeState::Running,
+            remote_build,
+        })
     }
 
-    /// 部署远端 runtime：SFTP 上传 agentd 二进制 + 写 version 文件（原子替换）。
-    ///
-    /// 流程：
-    /// 1. 检查本地 agentd 二进制存在（`local_agentd_path()`），不存在 → `RuntimeMissing`
-    /// 2. SSH exec `mkdir -p <remote_dir>`
-    /// 3. SFTP upload 本地二进制 → 远端 `<remote_bin>.termbridge-tmp`
-    ///    （同目录临时文件；通过临时 SSH session + `SshTerminalHandle::open_sftp_provider`）
-    /// 4. SSH exec `chmod 0755 <tmp>` + `mv -f <tmp> <remote_bin>`（同目录 → 同一
-    ///    文件系统 → rename(2) 原子替换；直接上传到最终路径被中断会留下"可执行
-    ///    但截断"的二进制，且 check_remote_runtime 不再报 Missing → 主机永久损坏
-    ///    需手工清理）
-    /// 5. SSH exec 写 version 文件（在成功替换之后写，保证 version 与实际二进制一致）
-    /// 6. 任一步失败 → `RuntimeDeployFailed`（尽力清理 tmp 残留）
+    /// 部署远端 runtime：架构探测 → SFTP 上传 agentd 二进制 → 原子 chmod+mv + 写 version 文件。
     async fn deploy_runtime(&self, host: &Host) -> Result<(), TermError> {
-        // 首次使用自动从发布包内置 resources/agentd 自举到本地缓存（wrapper/平台包
-        // 均保持 exe 同目录布局，故可稳定解析）；都不可用才报 RuntimeMissing。
-        // 错误信息必须自包含（What/Why/Fix）：消费方是无 agentd 记忆的 agent 会话，
-        // 不能假设它知道 agentd 是什么、装在哪、怎么补（用户反馈：新会话无法部署持久会话）
-        let Some(local_path) = Self::ensure_local_agentd() else {
-            // current_exe() 失败的极端情况下回退到相对描述，保证信息仍可读
-            let bundled = Self::bundled_agentd_path()
+        // 1. 单次远端探测：同时取 OS/Arch 与 $HOME，避免把 x86_64 二进制误传到 ARM64/非 Linux 主机
+        let env_out = self
+            .ssh
+            .exec(host, "sh -c 'printf \"%s\\n%s\\n\" \"$(uname -s) $(uname -m)\" \"$HOME\"'")
+            .await?;
+        let mut lines = env_out.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
+        let uname_line = lines.next().unwrap_or("");
+        let home = lines.next().unwrap_or("").to_string();
+        let mut parts = uname_line.split_whitespace();
+        let remote_os = parts.next().unwrap_or("");
+        let remote_arch = normalize_remote_arch(parts.next().unwrap_or(""));
+        if !remote_os.eq_ignore_ascii_case("linux") {
+            return Err(TermError::InvalidArgument(format!(
+                "persistent sessions (agentd) only support Linux remote hosts, got '{uname_line}'. \
+                 Use standard session (persistent=false) instead."
+            )));
+        }
+        if home.is_empty() || !home.starts_with('/') {
+            return Err(TermError::ChannelError(format!(
+                "invalid remote HOME directory: '{home}'"
+            )));
+        }
+
+        let target_triple = format!("linux-{remote_arch}");
+        let Some(local_path) = Self::ensure_local_agentd_for(&target_triple) else {
+            let bundled = Self::bundled_agentd_path_for(&target_triple)
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| {
-                    "<exe dir>/resources/agentd/linux-x86_64/termbridge-agentd".to_string()
+                    format!("<exe dir>/resources/agentd/{target_triple}/termbridge-agentd")
                 });
+            let arch_note = if remote_arch != "x86_64" {
+                format!(
+                    " Note: remote host architecture is '{remote_arch}' (release packages currently \
+                     bundle linux-x86_64 by default); use standard session (persistent=false) or \
+                     build agentd for {remote_arch}-unknown-linux-musl and place it at {}.",
+                    Self::local_agentd_cache_path_for(&target_triple).display()
+                )
+            } else {
+                String::new()
+            };
             return Err(TermError::RuntimeMissing(format!(
                 "persistent sessions (open_session with persistent=true) require the TermBridge \
-                 agentd daemon binary (Linux x86_64) to be available locally so it can be \
+                 agentd daemon binary ({target_triple}) to be available locally so it can be \
                  auto-deployed to the remote host, but it was not found. Checked locations: \
                  bundled copy at {bundled} and local cache at {}. This usually means termbridge \
                  was installed by a method that does not bundle agentd (npm package without \
-                 resources/, cargo install, or a dev build). Fix (pick one): (1) download a \
+                 resources/, cargo install, or a dev build).{arch_note} Fix (pick one): (1) download a \
                  release archive from https://github.com/summerxzp/TermBridge/releases, which \
                  bundles agentd under resources/; (2) if installed via npm \
                  @summerxzp/termbridge-mcp, reinstall it and verify the platform package \
-                 contains resources/agentd; (3) for dev builds, build on/for Linux with \
+                 contains resources/agentd; (3) for dev builds, build for Linux with \
                  `cargo build --release -p termbridge-agentd` and copy the binary to the \
                  local cache path above. Standard sessions (persistent=false) work without \
                  agentd.",
@@ -1131,125 +1183,74 @@ impl PersistentProvider {
 
         tracing::info!(
             host = %host.name,
+            target = %target_triple,
             local = %local_path.display(),
             "deploying remote runtime"
         );
 
-        // 获取远端 home 目录（SFTP 路径需绝对路径，不展开 ~）
-        let home = self
-            .ssh
-            .exec(host, "echo $HOME")
-            .await?
-            .trim()
-            .to_string();
         let remote_dir = format!("{home}/.local/share/termbridge");
         let remote_bin = format!("{remote_dir}/termbridge-agentd");
         let remote_version = format!("{remote_dir}/agentd.version");
-        // 原子部署的临时文件：与最终路径同目录（同一文件系统，mv 才是 rename(2)）
-        let remote_tmp = format!("{remote_bin}.termbridge-tmp");
+        let rand_suffix: u32 = rand::random();
+        let remote_tmp = format!(
+            "{remote_bin}.tb-tmp-{}-{rand_suffix:08x}",
+            std::process::id()
+        );
 
-        // mkdir
+        let q_dir = shell_single_quote(&remote_dir);
+        let q_tmp = shell_single_quote(&remote_tmp);
+        let q_bin = shell_single_quote(&remote_bin);
+        let q_ver = shell_single_quote(&remote_version);
+
+        // mkdir (0700)
         self.ssh
-            .exec(host, &format!("mkdir -p {remote_dir}"))
+            .exec(host, &format!("sh -c 'mkdir -p {q_dir} && chmod 700 {q_dir}'"))
             .await?;
 
-        // SFTP upload → tmp 文件（开临时 SSH session，复用 SshTerminalHandle::open_sftp_provider）
-        let temp_req = OpenTerminalRequest {
-            host: host.clone(),
-            pty_size: PtySize::default(),
-            persistent: false,
-            name: None,
-            password: None,
-        };
-        let handle = self.ssh.open(temp_req).await?;
-        let deploy_result: Result<(), TermError> = async {
-            let any = handle.as_any();
-            let ssh_handle = any
-                .downcast_ref::<SshTerminalHandle>()
-                .ok_or_else(|| {
-                    TermError::ChannelError(
-                        "downcast to SshTerminalHandle failed for SFTP upload".into(),
-                    )
-                })?;
-            let sftp = ssh_handle.open_sftp_provider().await?;
-            sftp.upload(&local_path, &remote_tmp).await?;
-            sftp.close().await.ok();
-            Ok(())
-        }
-        .await;
-        // 无论上传成功与否都 close 临时 session
-        let _ = handle.close().await;
+        // SFTP upload → tmp 文件（直连 SFTP subsystem，不分配无用 PTY+shell）
+        let (sftp, _sftp_conn) = self.ssh.open_sftp_session(host).await?;
+        let deploy_result = sftp.upload(&local_path, &remote_tmp).await;
+        let _ = sftp.close().await;
+        drop(_sftp_conn);
         if let Err(e) = deploy_result {
-            // 上传失败：清理半成品 tmp（尽力而为）
-            let _ = self.ssh.exec(host, &format!("rm -f {remote_tmp}")).await;
+            let _ = self
+                .ssh
+                .exec(host, &format!("sh -c 'rm -f {q_tmp}'"))
+                .await;
             return Err(e);
         }
 
-        // chmod 0755 + 原子替换（同目录 mv → rename(2)）：最终路径要么是完整的
-        // 旧版本，要么是完整的新版本，不会出现截断的可执行文件
-        let finalize = async {
-            self.ssh
-                .exec(host, &format!("chmod 0755 {remote_tmp}"))
-                .await?;
-            self.ssh
-                .exec(host, &format!("mv -f {remote_tmp} {remote_bin}"))
-                .await?;
-            Ok::<(), TermError>(())
-        }
-        .await;
-        if let Err(e) = finalize {
-            // 改名失败：清理 tmp（尽力而为，避免遗留垃圾文件）
-            let _ = self.ssh.exec(host, &format!("rm -f {remote_tmp}")).await;
+        // 合并单次 SSH 往返：chmod 0755 + 原子 mv + 写 version 文件
+        let version_json = format!(
+            "{{\"protocol_version\":{},\"build\":\"{}\"}}",
+            PROTOCOL_VERSION, BUILD_VERSION
+        );
+        let q_ver_json = shell_single_quote(&version_json);
+        let finalize_cmd = format!(
+            "sh -c 'chmod 0755 {q_tmp} && mv -f {q_tmp} {q_bin} && printf \"%s\\n\" {q_ver_json} > {q_ver}'"
+        );
+        if let Err(e) = self.ssh.exec(host, &finalize_cmd).await {
+            let _ = self
+                .ssh
+                .exec(host, &format!("sh -c 'rm -f {q_tmp}'"))
+                .await;
             return Err(e);
         }
 
-        // 写 version 文件（成功替换之后，保证 version 与实际二进制一致）
-        self.ssh
-            .exec(
-                host,
-                &format!(
-                    "echo '{{\"protocol_version\":{},\"build\":\"{}\"}}' > {}",
-                    PROTOCOL_VERSION, BUILD_VERSION, remote_version
-                ),
-            )
-            .await?;
-
-        tracing::info!(host = %host.name, "remote runtime deployed");
+        tracing::info!(host = %host.name, build = BUILD_VERSION, "remote runtime deployed");
         Ok(())
-    }
-
-    /// 计算远端默认 socket 路径（与 agentd/src/main.rs `default_socket_path`
-    /// 的解析规则一致，远端 shell 求值）。
-    async fn remote_socket_path(&self, host: &Host) -> Result<String, TermError> {
-        Ok(self
-            .ssh
-            .exec(
-                host,
-                "echo ${XDG_RUNTIME_DIR:-$HOME/.local/share/termbridge}/termbridge.sock",
-            )
-            .await?
-            .trim()
-            .to_string())
     }
 
     /// 启动 daemon（幂等），返回 socket 路径 + daemon_id。
     ///
-    /// 1. 计算默认 socket 路径：`${XDG_RUNTIME_DIR:-$HOME/.local/share/termbridge}/termbridge.sock`
-    /// 2. 执行 `termbridge-agentd bootstrap --sock <path>`（幂等：已运行则返回现有信息）
-    /// 3. 解析 stdout JSON：`{ daemon_id, socket, protocol_version, build }`
-    ///
-    /// `daemon_id` 供调用方判断是否真的 spawn 了新 daemon：daemon 已在运行时
-    /// agentd bootstrap 返回字面量 `"existing"`，否则为新生成的 daemon id。
+    /// 直接调用 `agentd bootstrap`（不传 `--sock`，由 agentd 自行计算默认路径并在 JSON
+    /// 返回 `"socket"`），省去一次多余的 `remote_socket_path` SSH 往返且兼容 fish/csh。
     async fn bootstrap_daemon(&self, host: &Host) -> Result<DaemonBootstrapInfo, TermError> {
-        // 计算默认 socket 路径
-        let default_socket = self.remote_socket_path(host).await?;
-
-        // 执行 bootstrap
         let stdout = self
             .ssh
             .exec(
                 host,
-                &format!("{} bootstrap --sock {}", Self::REMOTE_BIN, default_socket),
+                "sh -c '\"$HOME/.local/share/termbridge/termbridge-agentd\" bootstrap'",
             )
             .await?;
 
@@ -1261,8 +1262,11 @@ impl PersistentProvider {
         let socket = json
             .get("socket")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .unwrap_or(default_socket);
+            .ok_or_else(|| {
+                TermError::ChannelError("bootstrap response missing socket field".into())
+            })?;
 
         let daemon_id = json
             .get("daemon_id")
@@ -1349,14 +1353,12 @@ impl PersistentProvider {
             }
         }
 
-        // 3. SIGTERM + 有界等待。用 stdout 标记（GONE/ALIVE）区分结果，避免解析
-        //    exec 的 exit-code 错误文本；命令整体 exit 0，输出必带标记。
-        let grace_seq: Vec<String> = (1..=Self::DAEMON_TERM_GRACE_SECS)
-            .map(|i| i.to_string())
-            .collect();
+        // 3. SIGTERM + 轮询 + 清理 socket/pid（全部包在 POSIX sh -c 内，兼容 fish/csh）
         let term_cmd = format!(
-            "kill {pid} 2>/dev/null; for i in {seq}; do sleep 1; kill -0 {pid} 2>/dev/null || {{ echo GONE; exit 0; }}; done; echo ALIVE",
-            seq = grace_seq.join(" "),
+            "sh -c 'kill {pid} 2>/dev/null; i=0; while [ \"$i\" -lt {iters} ]; do \
+             kill -0 {pid} 2>/dev/null || {{ echo GONE; exit 0; }}; \
+             sleep 0.2 2>/dev/null || sleep 1; i=$((i+1)); done; echo ALIVE'",
+            iters = Self::DAEMON_TERM_GRACE_SECS * 5,
         );
         let forced = match self.ssh.exec(host, &term_cmd).await {
             Ok(out) if out.contains("GONE") => false,
@@ -1368,7 +1370,7 @@ impl PersistentProvider {
                     "daemon 未在 SIGTERM 宽限期内退出，升级 kill -9"
                 );
                 let kill9_cmd = format!(
-                    "kill -9 {pid} 2>/dev/null; sleep 1; kill -0 {pid} 2>/dev/null || echo GONE"
+                    "sh -c 'kill -9 {pid} 2>/dev/null; sleep 1; kill -0 {pid} 2>/dev/null || echo GONE'"
                 );
                 let out9 = self.ssh.exec(host, &kill9_cmd).await?;
                 if !out9.contains("GONE") {
@@ -1379,8 +1381,6 @@ impl PersistentProvider {
                 true
             }
             Ok(_) => {
-                // 无标记输出（异常 shell 行为 / channel 未回 ExitStatus）：按失败
-                // 处理，绝不假定已停止
                 return Err(TermError::ChannelError(format!(
                     "kill daemon (pid {pid}): 远端输出缺少 GONE/ALIVE 标记"
                 )));
@@ -1388,17 +1388,14 @@ impl PersistentProvider {
             Err(e) => return Err(e),
         };
 
-        // 4. 清理残留 socket 文件（尽力而为，失败不影响"已停止"结论）
-        match self.remote_socket_path(host).await {
-            Ok(socket) => {
-                if let Err(e) = self.ssh.exec(host, &format!("rm -f {socket}")).await {
-                    tracing::warn!(host = %host.name, socket, error = %e, "清理残留 socket 失败（尽力而为）");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(host = %host.name, error = %e, "计算 socket 路径失败，跳过残留 socket 清理");
-            }
-        }
+        // 4. 单次清理残留 socket 与 pid 文件（尽力而为）
+        let _ = self
+            .ssh
+            .exec(
+                host,
+                "sh -c 'rm -f \"${XDG_RUNTIME_DIR:-$HOME/.local/share/termbridge}/termbridge.sock\" \"$HOME/.local/share/termbridge/agentd.pid\"'",
+            )
+            .await;
 
         tracing::info!(host = %host.name, pid, forced, "remote daemon stopped");
         Ok(RemoteDaemonStopResult::Stopped { pid, forced })
@@ -1420,6 +1417,8 @@ impl PersistentProvider {
         &self,
         host: &Host,
     ) -> Result<RemoteDaemonRestartReport, TermError> {
+        let lock = self.host_lock(host);
+        let _guard = lock.lock().await;
         tracing::info!(host = %host.name, "restart_remote_daemon: 开始");
 
         // 1. 确保 runtime 就绪（缺失 / 版本不匹配 → 部署）
@@ -1497,43 +1496,114 @@ impl PersistentProvider {
             .join("termbridge-agentd")
     }
 
-    /// 确保本地 agentd 就绪：本地缓存存在则直接用；否则从当前可执行文件同目录的
-    /// `resources/agentd/linux-x86_64/termbridge-agentd`（发布包内嵌，wrapper/平台包
-    /// 保持同目录布局）自动复制到 `local_agentd_path()`。都不可用 → None。
-    fn ensure_local_agentd() -> Option<PathBuf> {
-        let local = Self::local_agentd_path();
-        let bundled = Self::bundled_agentd_path()?; // 无发布包布局（如开发机）→ None
-        ensure_agentd_copy(&local, &bundled)
+    /// 版本化本地缓存路径：`<data_local_dir>/TermBridge/agentd/<BUILD_VERSION>/<target>/termbridge-agentd`。
+    /// 升级 TermBridge 后 BUILD_VERSION 变化，自然命中新版本缓存，避免旧缓存永不刷新（P0-6）。
+    fn local_agentd_cache_path_for(target: &str) -> PathBuf {
+        let base = dirs::data_local_dir().unwrap_or_else(|| {
+            std::env::var("LOCALAPPDATA").unwrap_or_default().into()
+        });
+        base.join("TermBridge")
+            .join("agentd")
+            .join(BUILD_VERSION)
+            .join(target)
+            .join("termbridge-agentd")
     }
 
-    /// 发布包内嵌 agentd 的路径：`<exe 同目录>/resources/agentd/linux-x86_64/termbridge-agentd`
-    fn bundled_agentd_path() -> Option<PathBuf> {
-        let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        Some(
-            dir.join("resources")
-                .join("agentd")
-                .join("linux-x86_64")
-                .join("termbridge-agentd"),
-        )
+    /// 确保本地 agentd 就绪（P0-6）：
+    /// 1. 若发布包同目录（含 `current_exe` 及其 `canonicalize` 目标目录）存在 `bundled`，
+    ///    优先将其原子同步到版本化缓存 `agentd/<BUILD_VERSION>/<target>/termbridge-agentd`；
+    /// 2. 否则检查版本化缓存；
+    /// 3. 对 `linux-x86_64` 额外兼容开发机手工放置的旧路径 `local_agentd_path()`。
+    fn ensure_local_agentd_for(target: &str) -> Option<PathBuf> {
+        let versioned_cache = Self::local_agentd_cache_path_for(target);
+        if let Some(bundled) = Self::bundled_agentd_path_for(target) {
+            if let Some(p) = ensure_agentd_copy(&versioned_cache, &bundled) {
+                return Some(p);
+            }
+        }
+        if versioned_cache.is_file() {
+            return Some(versioned_cache);
+        }
+        if target == "linux-x86_64" {
+            let legacy = Self::local_agentd_path();
+            if legacy.is_file() {
+                return Some(legacy);
+            }
+        }
+        None
+    }
+
+    /// 发布包内嵌 agentd 的路径：`<exe 同目录>/resources/agentd/<target>/termbridge-agentd`
+    /// （同时尝试 `current_exe()` 与 `canonicalize(current_exe())`，兼容符号链接安装）。
+    fn bundled_agentd_path_for(target: &str) -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let rel = PathBuf::from("resources")
+            .join("agentd")
+            .join(target)
+            .join("termbridge-agentd");
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(&rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Ok(canon) = fs::canonicalize(&exe) {
+            if let Some(dir) = canon.parent() {
+                let candidate = dir.join(&rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        exe.parent().map(|d| d.join(rel))
     }
 }
 
-/// 纯函数：目标已存在 → 直接返回；bundled 存在 → 复制（含父目录创建 + POSIX 执行位）；
-/// 否则 None。（可单测）
+/// 纯函数：将远端 `uname -m` 规范化为发布包架构目录名。
+fn normalize_remote_arch(raw: &str) -> &'static str {
+    match raw.trim() {
+        "x86_64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        _ => "unsupported",
+    }
+}
+
+/// POSIX sh 单引号安全转义。
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// 纯函数：目标已存在 → 直接返回；bundled 存在 → 经唯一临时文件原子复制（含父目录创建 +
+/// POSIX 执行位）再 rename；否则 None。（可单测）
 fn ensure_agentd_copy(local: &Path, bundled: &Path) -> Option<PathBuf> {
     if local.is_file() {
         return Some(local.to_path_buf());
     }
-    let copied = bundled.is_file()
-        && local.parent().map(|p| fs::create_dir_all(p).is_ok()).unwrap_or(false)
-        && fs::copy(bundled, local).is_ok();
-    if !copied {
+    if !bundled.is_file() {
+        return None;
+    }
+    let parent = local.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    let suffix: u32 = rand::random();
+    let tmp = parent.join(format!(
+        ".termbridge-agentd.tmp-{}-{suffix:08x}",
+        std::process::id()
+    ));
+    if fs::copy(bundled, &tmp).is_err() {
+        let _ = fs::remove_file(&tmp);
         return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(local, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    }
+    if fs::rename(&tmp, local).is_err() {
+        // 并发复制下若另一线程已就绪，接受已有文件并清掉自己的 tmp
+        let _ = fs::remove_file(&tmp);
+        if !local.is_file() {
+            return None;
+        }
     }
     tracing::info!(
         bundled = %bundled.display(),
@@ -1878,6 +1948,8 @@ mod tests {
             proxy_jump: None,
             user_known_hosts_files: vec![],
             strict_host_key_checking: "yes".into(),
+            identities_only: false,
+            identity_agent: None,
         };
         let err = match provider
             .open(OpenTerminalRequest {

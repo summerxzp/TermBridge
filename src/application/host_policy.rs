@@ -19,7 +19,9 @@
 //! 操作的副作用隐式修改 Host Policy。配置文件只由用户显式编辑或 GUI 显式写入。
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -158,11 +160,29 @@ impl ResolvedPolicy {
 /// "除该哨兵路径本身外全拒"，绝不等价于 `["/"]` 全放行。
 const CORRUPT_DENY_ALL_SCOPE: &str = "/__termbridge_host_policy_corrupt_deny_all__";
 
-/// HostPolicy 解析器：加载 hosts.toml + 按优先级合并（ADR-0017 §2.4）。
-///
-/// 不可变原则（ADR-0017 §2.2）：本结构只读不写。配置文件由用户显式编辑，
-/// TermBridge 永不作为操作副作用修改它。
-pub struct HostPolicyResolver {
+/// 文件签名：用于按需热重载（仅在文件增删/改写/长度或 mtime 变化时重读）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileSig {
+    Missing,
+    Present {
+        modified: Option<SystemTime>,
+        len: u64,
+    },
+    Unreadable,
+}
+
+fn probe_file_sig(path: &Path) -> FileSig {
+    match std::fs::metadata(path) {
+        Ok(meta) => FileSig::Present {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileSig::Missing,
+        Err(_) => FileSig::Unreadable,
+    }
+}
+
+struct ResolverState {
     config: HostPolicyConfig,
     /// 配置损坏标记（P2-2 fail-closed）：hosts.toml 存在但不可读 / 不可解析时置位。
     ///
@@ -172,6 +192,19 @@ pub struct HostPolicyResolver {
     /// （`CORRUPT_DENY_ALL_SCOPE`），fail-closed 直到用户修复配置；
     /// auth / session 仍走 system default（保守）。
     corrupt: bool,
+    file_sig: FileSig,
+}
+
+/// HostPolicy 解析器：加载 hosts.toml + 按优先级合并（ADR-0017 §2.4）。
+///
+/// 不可变原则（ADR-0017 §2.2）：本结构只读不写。配置文件由用户显式编辑，
+/// TermBridge 永不作为操作副作用修改它。
+///
+/// 支持基于文件元数据（mtime + 长度）的按需热重载：用户在 MCP 运行期间
+/// 编辑或修复 `hosts.toml`，下一次查询会自动感知并重载，无需重启进程。
+pub struct HostPolicyResolver {
+    source_path: Option<PathBuf>,
+    state: RwLock<ResolverState>,
 }
 
 impl HostPolicyResolver {
@@ -192,13 +225,23 @@ impl HostPolicyResolver {
     /// 容错策略见 `load_default`：不存在 → 空配置；存在但不可读 / 不可解析
     /// → fail-closed（corrupt 标记 + 全拒 SFTP scope）。
     pub fn load_from(path: &Path) -> Self {
+        let initial = Self::load_state_from(path);
+        Self {
+            source_path: Some(path.to_path_buf()),
+            state: RwLock::new(initial),
+        }
+    }
+
+    fn load_state_from(path: &Path) -> ResolverState {
+        let file_sig = probe_file_sig(path);
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // 文件不存在是正常情况（首次使用），空配置 + 走 system default
-                return Self {
+                return ResolverState {
                     config: HostPolicyConfig::default(),
                     corrupt: false,
+                    file_sig: FileSig::Missing,
                 };
             }
             Err(e) => {
@@ -210,9 +253,10 @@ impl HostPolicyResolver {
                     "host policy config exists but cannot be read; failing closed: \
                      SFTP remote scope denies all paths until the file is fixed"
                 );
-                return Self {
+                return ResolverState {
                     config: HostPolicyConfig::default(),
                     corrupt: true,
+                    file_sig,
                 };
             }
         };
@@ -225,9 +269,10 @@ impl HostPolicyResolver {
                     host_count = cfg.hosts.len(),
                     "host policy config loaded"
                 );
-                Self {
+                ResolverState {
                     config: cfg,
                     corrupt: false,
+                    file_sig,
                 }
             }
             Err(e) => {
@@ -239,27 +284,66 @@ impl HostPolicyResolver {
                     "failed to parse host policy config; failing closed: \
                      SFTP remote scope denies all paths until hosts.toml is fixed"
                 );
-                Self {
+                ResolverState {
                     config: HostPolicyConfig::default(),
                     corrupt: true,
+                    file_sig,
                 }
             }
         }
     }
 
+    /// 检查底层 hosts.toml 是否有变更，必要时重载（单次 stat，无变化零解析开销）。
+    fn maybe_reload(&self) {
+        let Some(path) = self.source_path.as_deref() else {
+            return;
+        };
+        let current_sig = probe_file_sig(path);
+        {
+            let guard = self.state.read();
+            if guard.file_sig == current_sig {
+                return;
+            }
+        }
+        let mut guard = self.state.write();
+        if guard.file_sig == current_sig {
+            return;
+        }
+        *guard = Self::load_state_from(path);
+    }
+
+    /// 精确匹配优先；未命中时做 ASCII 大小写不敏感回退（SSH Host 别名不区分大小写）。
+    fn lookup_host<'a>(config: &'a HostPolicyConfig, host_alias: &str) -> Option<&'a HostPolicy> {
+        config.hosts.get(host_alias).or_else(|| {
+            config
+                .hosts
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(host_alias))
+                .map(|(_, v)| v)
+        })
+    }
+
     /// 用空配置创建（所有 host 走 system default，测试用）。
     pub fn empty() -> Self {
         Self {
-            config: HostPolicyConfig::default(),
-            corrupt: false,
+            source_path: None,
+            state: RwLock::new(ResolverState {
+                config: HostPolicyConfig::default(),
+                corrupt: false,
+                file_sig: FileSig::Missing,
+            }),
         }
     }
 
     /// 用预加载的配置创建（测试用）。
     pub fn with_config(config: HostPolicyConfig) -> Self {
         Self {
-            config,
-            corrupt: false,
+            source_path: None,
+            state: RwLock::new(ResolverState {
+                config,
+                corrupt: false,
+                file_sig: FileSig::Missing,
+            }),
         }
     }
 
@@ -268,7 +352,8 @@ impl HostPolicyResolver {
     /// true 表示 hosts.toml 存在但不可读 / 不可解析：SFTP 远端 scope 全拒，
     /// auth / session 走 system default。供 GUI / CLI 展示与诊断。
     pub fn is_corrupt(&self) -> bool {
-        self.corrupt
+        self.maybe_reload();
+        self.state.read().corrupt
     }
 
     /// 解析某 host 的最终策略（ADR-0017 §2.4 优先级）。
@@ -284,7 +369,9 @@ impl HostPolicyResolver {
         explicit_auth: Option<AuthMode>,
         explicit_session: Option<SessionMode>,
     ) -> ResolvedPolicy {
-        let host_policy = self.config.hosts.get(host_alias);
+        self.maybe_reload();
+        let guard = self.state.read();
+        let host_policy = Self::lookup_host(&guard.config, host_alias);
         let default = ResolvedPolicy::default_policy();
 
         // 优先级合并：explicit > host policy > system default
@@ -302,8 +389,10 @@ impl HostPolicyResolver {
     /// 查询某 host 的策略原值（未经优先级合并，字段可能为 None）。
     ///
     /// 用于 GUI / CLI 展示当前配置。host 未配置时返回 None。
-    pub fn get_host_policy(&self, host_alias: &str) -> Option<&HostPolicy> {
-        self.config.hosts.get(host_alias)
+    pub fn get_host_policy(&self, host_alias: &str) -> Option<HostPolicy> {
+        self.maybe_reload();
+        let guard = self.state.read();
+        Self::lookup_host(&guard.config, host_alias).cloned()
     }
 
     /// 主机级远端路径声明（ADR-0005 §4）：`hosts.toml [hosts.<别名>].allowed_remote_paths`。
@@ -316,22 +405,23 @@ impl HostPolicyResolver {
     /// 不可能匹配任何真实远端路径的哨兵 scope（`CORRUPT_DENY_ALL_SCOPE`），
     /// check_remote_access 对所有目标报 REMOTE_PATH_NOT_ALLOWED，直到配置修复。
     pub fn allowed_remote_paths_for(&self, host_alias: &str) -> Option<Vec<String>> {
-        if self.corrupt {
+        self.maybe_reload();
+        let guard = self.state.read();
+        if guard.corrupt {
             tracing::warn!(
                 host = %host_alias,
                 "host policy config is corrupt; SFTP remote scope denied for host (fail-closed)"
             );
             return Some(vec![CORRUPT_DENY_ALL_SCOPE.to_string()]);
         }
-        self.config
-            .hosts
-            .get(host_alias)
+        Self::lookup_host(&guard.config, host_alias)
             .and_then(|p| p.allowed_remote_paths.clone())
     }
 
     /// 列出所有已配置的 host 别名。
-    pub fn list_configured_hosts(&self) -> Vec<&str> {
-        self.config.hosts.keys().map(|s| s.as_str()).collect()
+    pub fn list_configured_hosts(&self) -> Vec<String> {
+        self.maybe_reload();
+        self.state.read().config.hosts.keys().cloned().collect()
     }
 }
 
@@ -352,7 +442,12 @@ fn warn_on_nested_dotted_host_keys(content: &str) {
         };
         let bad: Vec<&String> = table
             .keys()
-            .filter(|k| k.as_str() != "auth" && k.as_str() != "session")
+            .filter(|k| {
+                !matches!(
+                    k.as_str(),
+                    "auth" | "session" | "allowed_remote_paths"
+                )
+            })
             .collect();
         if !bad.is_empty() {
             tracing::warn!(
@@ -384,9 +479,11 @@ fn warn_on_nested_dotted_host_keys(content: &str) {
 /// 见 `infrastructure/username_store.rs`）也复用此目录。
 pub fn default_config_dir() -> PathBuf {
     let base = if cfg!(target_os = "macos") {
-        // macOS: 强制 XDG 风格（~/.config），尊重 XDG_CONFIG_HOME 环境变量
+        // macOS: 强制 XDG 风格（~/.config），尊重有效的绝对路径 XDG_CONFIG_HOME
         std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .unwrap_or_else(|| {
                 dirs::home_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
@@ -905,6 +1002,45 @@ auth = "password"
         let mut hosts = resolver.list_configured_hosts();
         hosts.sort();
         assert_eq!(hosts, vec!["dev", "prod"]);
+    }
+
+    #[test]
+    fn lookup_falls_back_to_case_insensitive_host_alias() {
+        let mut config = HostPolicyConfig::default();
+        config.hosts.insert(
+            "ProdBox".into(),
+            HostPolicy {
+                auth: Some(AuthMode::Password),
+                session: Some(SessionMode::Standard),
+                allowed_remote_paths: Some(vec!["/srv/app".into()]),
+            },
+        );
+        let resolver = HostPolicyResolver::with_config(config);
+        assert_eq!(resolver.resolve("prodbox", None, None).auth, AuthMode::Password);
+        assert_eq!(
+            resolver.allowed_remote_paths_for("PRODBOX"),
+            Some(vec!["/srv/app".to_string()])
+        );
+    }
+
+    #[test]
+    fn hot_reloads_when_hosts_toml_is_repaired_or_updated() {
+        let path = temp_file("not valid toml [[[");
+        let resolver = HostPolicyResolver::load_from(&path);
+        assert!(resolver.is_corrupt());
+
+        // 修复文件后（内容长度与 mtime 均变化），无需重建 resolver 即可自动恢复
+        std::fs::write(
+            &path,
+            "[hosts.prod]\nauth = \"password\"\nallowed_remote_paths = [\"/srv/app\"]\n",
+        )
+        .unwrap();
+        assert!(!resolver.is_corrupt());
+        assert_eq!(resolver.resolve("prod", None, None).auth, AuthMode::Password);
+        assert_eq!(
+            resolver.allowed_remote_paths_for("prod"),
+            Some(vec!["/srv/app".to_string()])
+        );
     }
 
     // ── 平台路径 ─────────────────────────────────────────────────────

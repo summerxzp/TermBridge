@@ -21,8 +21,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// 协议版本（仅在不向后兼容的协议变更时 bump，独立于 build 版本）
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Build 版本字符串（握手用）
-pub const BUILD_VERSION: &str = "0.1.0";
+/// Build 版本字符串（握手用，取自 Cargo workspace 版本单源）
+pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 单条消息最大长度（128MB，防止恶意长度前缀导致 OOM）
 pub const MAX_MSG_LEN: u32 = 128 * 1024 * 1024;

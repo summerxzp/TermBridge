@@ -96,29 +96,34 @@ impl SessionState {
 pub struct Session {
     id: SessionId,
     host: HostName,
+    name: Option<String>,
     state: Arc<Mutex<SessionState>>,
-    pty_size: PtySize,
+    pty_size: Mutex<PtySize>,
     output: OutputEngine,
     handle: Arc<dyn TerminalHandle>,
     read_task: Mutex<Option<JoinHandle<()>>>,
-    /// 最近一次活动时间（Unix 秒）。send_input / read_output / send_control 调用时更新。
-    /// idleReaper 据此判定是否空闲超时（§7.4 Phase 1）。
     last_activity: AtomicU64,
-    /// 执行事件时间线（Phase 4-A）。记录命令/输出/控制/状态事件元数据。
     timeline: Timeline,
-    /// Session 创建时间（Unix 毫秒，Phase 4-B）。
     created_at: u64,
-    /// 审批模式（ADR-0018）。session-scoped，不持久化。
     approval_mode: parking_lot::Mutex<ApprovalMode>,
 }
 
 impl Session {
-    /// 创建并启动 PTY read task。
-    ///
-    /// 调用方（SessionManager）先 `provider.open()` 拿到 handle，再 `Session::new(...)`。
+    /// 创建并启动 PTY read task（无名称）。
     pub fn new(
         id: SessionId,
         host: HostName,
+        pty_size: PtySize,
+        handle: Arc<dyn TerminalHandle>,
+    ) -> Self {
+        Self::with_name(id, host, None, pty_size, handle)
+    }
+
+    /// 创建并启动 PTY read task（可带人类可读名称）。
+    pub fn with_name(
+        id: SessionId,
+        host: HostName,
+        name: Option<String>,
         pty_size: PtySize,
         handle: Arc<dyn TerminalHandle>,
     ) -> Self {
@@ -139,7 +144,6 @@ impl Session {
             loop {
                 match read_handle.read().await {
                     Ok(Some(data)) => {
-                        // Phase 4-A：记录 output 事件（write 前后 cursor + bytes）
                         let cursor_start = buffer.written();
                         buffer.write(&data);
                         let cursor_end = buffer.written();
@@ -155,19 +159,27 @@ impl Session {
                     }
                 }
             }
-            // read task 退出 = 连接断开。置 Lost（§4.6 契约 10）。
-            // 只在仍 Ready 时置 Lost（close 流程会先置 Closing/Closed）。
-            let mut g = read_state.lock();
-            if *g == SessionState::Ready {
-                *g = SessionState::Lost;
+            // read task 退出 = 连接断开。置 Lost 并记录 ready → lost 时间线事件（#11）
+            let transitioned = {
+                let mut g = read_state.lock();
+                if *g == SessionState::Ready {
+                    *g = SessionState::Lost;
+                    true
+                } else {
+                    false
+                }
+            };
+            if transitioned {
+                read_timeline.record_state_change("ready", "lost");
             }
         });
 
         Self {
             id,
             host,
+            name,
             state,
-            pty_size,
+            pty_size: Mutex::new(pty_size),
             output,
             handle,
             read_task: Mutex::new(Some(read_task)),
@@ -191,7 +203,11 @@ impl Session {
     }
 
     pub fn pty_size(&self) -> PtySize {
-        self.pty_size
+        *self.pty_size.lock()
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 
     /// 最近一次活动时间（Unix 秒）。
@@ -230,8 +246,8 @@ impl Session {
         now_secs().saturating_sub(last) >= threshold_secs
     }
 
-    /// 刷新 last_activity 为当前时间。send_input / read_output / send_control 调用前触发。
-    fn touch_last_activity(&self) {
+    /// 刷新 last_activity 为当前时间。send_input / read_output / send_control / SFTP / resize 调用前触发。
+    pub fn touch_last_activity(&self) {
         self.last_activity.store(now_secs(), Ordering::Relaxed);
     }
 
@@ -278,10 +294,11 @@ impl Session {
     }
 
     /// 写输入到 PTY（§4.6 契约 7：立即返回，不等命令完成）。
-    /// 仅 `Ready` 允许写；Lost/Closed 拒绝（连接已断）。
+    /// 仅 `Ready` 允许写；Lost/Closed 拒绝（Lost 时在消息中提示 reconnect_session）。
     pub async fn send_input(&self, data: &[u8]) -> Result<(), TermError> {
-        if !self.state().is_usable() {
-            return Err(TermError::SessionClosed(self.id.clone()));
+        let st = self.state();
+        if !st.is_usable() {
+            return Err(self.unusable_err(st));
         }
         self.touch_last_activity();
         // Phase 4-A：记录命令事件（发送前的 written cursor 作为 cursor_before）
@@ -292,8 +309,9 @@ impl Session {
 
     /// 发控制字符（§4.6 契约 8）。仅 `Ready` 允许。
     pub async fn send_control(&self, key: ControlKey) -> Result<(), TermError> {
-        if !self.state().is_usable() {
-            return Err(TermError::SessionClosed(self.id.clone()));
+        let st = self.state();
+        if !st.is_usable() {
+            return Err(self.unusable_err(st));
         }
         self.touch_last_activity();
         // Phase 4-A：记录控制键事件
@@ -301,27 +319,41 @@ impl Session {
         self.handle.send_control(key).await
     }
 
-    /// 调整 PTY 尺寸。仅 `Ready` 允许。
+    /// 调整 PTY 尺寸（同步更新内部 pty_size 并刷新活跃时间）。仅 `Ready` 允许。
     pub async fn resize(&self, size: PtySize) -> Result<(), TermError> {
-        if !self.state().is_usable() {
-            return Err(TermError::SessionClosed(self.id.clone()));
+        let st = self.state();
+        if !st.is_usable() {
+            return Err(self.unusable_err(st));
         }
-        self.handle.resize(size).await
+        self.touch_last_activity();
+        self.handle.resize(size).await?;
+        *self.pty_size.lock() = size;
+        Ok(())
     }
 
-    /// 关闭 Session（§4.6 契约 9：Session close 才结束远端 shell）。
-    ///
-    /// 幂等：已 Closed 直接返回 Ok。Lost 也会转为 Closed（清理本地资源）。
-    pub async fn close(&self) -> Result<(), TermError> {
-        // 已 Closed：幂等返回
-        if self.state().is_closed() {
-            return Ok(());
+    fn unusable_err(&self, st: SessionState) -> TermError {
+        if st == SessionState::Lost {
+            TermError::SessionClosed(format!(
+                "{} (session is lost; call reconnect_session to recover)",
+                self.id
+            ))
+        } else {
+            TermError::SessionClosed(self.id.clone())
         }
-        // Phase 4-A：记录 Ready/Lost → Closing 转换
-        let from_state = format!("{:?}", self.state()).to_ascii_lowercase();
+    }
+
+    /// 关闭 Session（§4.6 契约 9：原子状态检查与切换，消除并发 close 竞态）。
+    pub async fn close(&self) -> Result<(), TermError> {
+        let from_state = {
+            let mut g = self.state.lock();
+            if matches!(*g, SessionState::Closing | SessionState::Closed) {
+                return Ok(());
+            }
+            let from = format!("{:?}", *g).to_ascii_lowercase();
+            *g = SessionState::Closing;
+            from
+        };
         self.timeline.record_state_change(&from_state, "closing");
-        // 标记 Closing，阻止并发写
-        *self.state.lock() = SessionState::Closing;
 
         // 1. abort read task（Lost 时已为 None，take 无副作用）
         if let Some(task) = self.read_task.lock().take() {
@@ -333,7 +365,6 @@ impl Session {
 
         // 3. 置 Closed（无论 handle.close 是否成功，Session 视角已关闭）
         *self.state.lock() = SessionState::Closed;
-        // Phase 4-A：记录 Closing → Closed 转换
         self.timeline.record_state_change("closing", "closed");
 
         res
@@ -366,7 +397,7 @@ pub struct SessionSummary {
     pub last_activity: u64,
     /// OutputEngine 当前 written cursor（Phase 4-B）。
     pub written: u64,
-    /// Session 名称（Phase 4-B：client 侧 Session 暂无 name 字段，恒为 None）。
+    /// Session 名称（可选，由 open_session / attach_remote_session 传入）。
     pub name: Option<String>,
     /// 审批模式（ADR-0018）。
     pub approval_mode: ApprovalMode,
@@ -378,11 +409,11 @@ impl Session {
             id: self.id.clone(),
             host: self.host.clone(),
             state: self.state(),
-            pty_size: self.pty_size,
+            pty_size: self.pty_size(),
             created_at: self.created_at,
             last_activity: self.last_activity.load(Ordering::Relaxed),
             written: self.output.buffer().written(),
-            name: None,
+            name: self.name.clone(),
             approval_mode: self.approval_mode(),
         }
     }

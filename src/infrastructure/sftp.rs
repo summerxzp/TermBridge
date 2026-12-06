@@ -107,10 +107,11 @@ impl SftpProvider {
             .await
             .map_err(|e| TermError::SftpError(format!("request_subsystem(sftp): {e}")))?;
 
-        // 3. 建立 SFTP 会话
+        // 3. 建立 SFTP 会话并上调单包超时到 30s（默认 10s 在慢盘/大目录 readdir 下易误超）
         let sftp = SftpSession::new(channel.into_stream())
             .await
             .map_err(|e| TermError::SftpError(format!("SftpSession::new: {e}")))?;
+        sftp.set_timeout(30);
 
         tracing::info!("sftp channel opened");
         Ok(Self {
@@ -119,50 +120,63 @@ impl SftpProvider {
         })
     }
 
-    /// 上传本地文件到远端（**原子写**，覆盖目标，修复 P2-3）。
-    ///
-    /// 流程：
-    /// 1. 写到远端临时文件 `<name>.termbridge-tmp-<pid>-<millis>`（与目标同目录，
-    ///    保证 rename 不跨文件系统）
-    /// 2. 流式拷贝（`tokio::io::copy`，不一次性载入内存）+ flush + shutdown
-    /// 3. stat 临时文件校验大小与本地一致（传输截断在 rename 前拦截）
-    /// 4. rename 临时文件 → 目标；目标已存在时 OpenSSH 对 `SSH_FXP_RENAME`
-    ///    返回 `SSH_FX_FAILURE`，此时先 remove 旧目标再 rename（见下）
-    /// 5. 任一步失败 → 清理临时文件（目标原内容不受影响）
-    ///
-    /// rename 语义（russh-sftp 2.4.0 调查结论）：`Features` 只协商 hardlink /
-    /// fsync / statvfs / expand-path / limits@openssh.com，**不支持
-    /// `posix-rename@openssh.com`**；高层 `SftpSession` 也未暴露 extended 请求，
-    /// 无法发原子覆盖。因此覆盖已有文件需要 remove→rename：新内容已完整落在
-    /// 临时文件后才删旧目标，remove 与 rename 之间存在极小的目标缺失窗口
-    /// （期间并发读会看到 ENOENT）。
     pub async fn upload(&self, local: &Path, remote: &str) -> Result<(), TermError> {
         tracing::info!(local = ?local, remote = remote, "sftp upload: starting");
 
-        let local_size = tokio::fs::metadata(local)
-            .await
-            .map_err(TermError::Io)?
-            .len();
+        // 先打开本地文件再 stat，避免 TOCTOU 并提前拒绝目录上传
+        let local_file = tokio::fs::File::open(local).await?;
+        let local_meta = local_file.metadata().await.map_err(TermError::Io)?;
+        if !local_meta.is_file() {
+            return Err(TermError::InvalidArgument(format!(
+                "sftp upload: local path '{}' is not a regular file",
+                local.display()
+            )));
+        }
+        let local_size = local_meta.len();
 
-        // 远端临时文件：与目标同目录；pid + 毫秒时间戳避免并发上传互相覆盖
+        // 保留远端已有文件的权限位（防覆盖 0600 密钥/配置变 0644 或 0755 脚本丢执行位，C6）；
+        // 若远端不存在且本地为 Unix，继承本地文件权限位（仅低 9 位 + 粘滞/特权过滤）
+        let preserved_mode: Option<u32> = match self.sftp.metadata(remote).await {
+            Ok(meta) => meta.permissions.map(|p| p & 0o7777),
+            Err(_) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    Some(local_meta.permissions().mode() & 0o0777)
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            }
+        };
+
         let tmp = remote_tmp_path(remote);
-
-        let mut local_file = tokio::fs::File::open(local).await?;
+        // 记录是否已在 replace 阶段删掉旧目标：若已删旧目标但 rename 失败，绝不删 tmp 造成双丢
+        let mut old_removed = false;
 
         let result: Result<u64, TermError> = async {
-            // 1. create() = CREATE | TRUNCATE | WRITE：只写临时文件，不碰目标
             let mut remote_file = self
                 .sftp
                 .create(&tmp)
                 .await
                 .map_err(|e| TermError::SftpError(format!("sftp create '{tmp}': {e}")))?;
 
-            // 2. 流式拷贝
-            let copied = tokio::io::copy(&mut local_file, &mut remote_file)
+            // 若需保留权限（尤其是 0600 机密文件），写入前即收紧临时文件权限
+            if let Some(mode) = preserved_mode {
+                let attrs = FileAttributes {
+                    permissions: Some(mode),
+                    ..Default::default()
+                };
+                let _ = self.sftp.set_metadata(&tmp, attrs).await;
+            }
+
+            // 128 KiB 缓冲流式拷贝（O1：绕开 tokio::io::copy 8 KiB 默认缓冲瓶颈，WAN 提速 8×–16×）
+            let mut reader = tokio::io::BufReader::with_capacity(128 * 1024, local_file);
+            let copied = tokio::io::copy_buf(&mut reader, &mut remote_file)
                 .await
                 .map_err(|e| TermError::SftpError(format!("sftp upload copy: {e}")))?;
 
-            // flush 等 pending writes 完成；shutdown 关闭远端 handle
             remote_file
                 .flush()
                 .await
@@ -172,7 +186,7 @@ impl SftpProvider {
                 .await
                 .map_err(|e| TermError::SftpError(format!("sftp upload shutdown: {e}")))?;
 
-            // 3. 大小校验：远端写入截断在 rename 前拦截
+            // 大小校验：远端写入截断在 rename 前拦截
             let remote_meta = self
                 .sftp
                 .metadata(&tmp)
@@ -186,14 +200,13 @@ impl SftpProvider {
                 )));
             }
 
-            // 4. rename 临时文件 → 目标
-            replace_remote_file(&self.sftp, &tmp, remote).await?;
+            replace_remote_file(&self.sftp, &tmp, remote, &mut old_removed).await?;
             Ok(copied)
         }
         .await;
 
-        // 失败清理：删除残留临时文件（best-effort，目标不受影响）
-        if result.is_err() {
+        // 失败清理：仅当未删除原目标时清理 tmp；若原目标已删且 rename 失败，保留 tmp 供人工恢复
+        if result.is_err() && !old_removed {
             if let Err(e) = self.sftp.remove_file(&tmp).await {
                 tracing::warn!(tmp = %tmp, error = %e, "sftp upload: cleanup tmp failed");
             }
@@ -212,61 +225,74 @@ impl SftpProvider {
         result.map(|_| ())
     }
 
-    /// 下载远端文件到本地（**原子写**）。
-    ///
-    /// 流程（ADR-0005 §5）：
-    /// 1. 写到临时文件 `<local>.termbridge-tmp-<pid>-<millis>`（同目录，pid +
-    ///    毫秒时间戳防并发下载互覆）
-    /// 2. fsync 临时文件
-    /// 3. rename 临时文件 → local（POSIX 原子）
-    /// 4. 任一步失败 → 清理临时文件
-    ///
-    /// 避免半写文件被 Agent 误读为完整产物。
     pub async fn download(&self, remote: &str, local: &Path) -> Result<(), TermError> {
         tracing::info!(remote = remote, local = ?local, "sftp download: starting");
 
-        // 临时文件路径：与目标同目录，pid + 毫秒时间戳防并发互覆。
-        // 不用 with_extension（会替换扩展名），直接拼接保证路径稳定。
         let tmp = local_tmp_path(local);
+        // 同步 Drop 守卫：即便下载 future 被取消/超时丢弃，也会清理残留本地 tmp 文件
+        struct LocalTmpGuard {
+            path: PathBuf,
+            armed: bool,
+        }
+        impl Drop for LocalTmpGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+        let mut tmp_guard = LocalTmpGuard {
+            path: tmp.clone(),
+            armed: true,
+        };
 
-        // 主流程：任一异常都跳到清理临时文件
         let result: Result<(), TermError> = async {
-            // 1. 打开远端文件（只读）
-            let mut remote_file = self
+            let remote_file = self
                 .sftp
                 .open(remote)
                 .await
                 .map_err(|e| TermError::SftpError(format!("sftp open '{remote}': {e}")))?;
 
-            // 2. 创建 + 打开本地临时文件（覆盖已有 tmp，幂等）
+            let expected_size = remote_file.metadata().await.ok().and_then(|m| m.size);
+
             let mut local_tmp = tokio::fs::File::create(&tmp)
                 .await
                 .map_err(TermError::Io)?;
 
-            // 3. 流式拷贝 远端 → 临时文件
-            let copied = tokio::io::copy(&mut remote_file, &mut local_tmp)
+            // 128 KiB 缓冲流式下载（O1：显著提升 WAN 吞吐，避免 8 KiB 单 RTT 限速）
+            let mut reader = tokio::io::BufReader::with_capacity(128 * 1024, remote_file);
+            let copied = tokio::io::copy_buf(&mut reader, &mut local_tmp)
                 .await
                 .map_err(|e| TermError::SftpError(format!("sftp download copy: {e}")))?;
+            let mut remote_file = reader.into_inner();
 
-            // 4. 关闭远端 handle（shutdown 等关闭确认）
+            // 校验下载字节数与远端文件长度一致，防止连接提前 EOF 导致静默截断（C6）
+            if let Some(expected) = expected_size {
+                if copied != expected {
+                    return Err(TermError::SftpError(format!(
+                        "sftp download size mismatch for '{remote}': \
+                         expected {expected} bytes, got {copied} bytes"
+                    )));
+                }
+            }
+
             remote_file
                 .shutdown()
                 .await
                 .map_err(|e| TermError::SftpError(format!("sftp download remote shutdown: {e}")))?;
 
-            // 5. fsync 临时文件（确保数据落盘后再 rename）
             local_tmp
                 .sync_all()
                 .await
                 .map_err(TermError::Io)?;
 
-            // 6. 关闭临时文件句柄（Windows 上 rename 前必须释放句柄）
+            // Windows 上 rename 前必须释放句柄
             drop(local_tmp);
 
-            // 7. rename 临时文件 → 目标路径（POSIX 原子）
             tokio::fs::rename(&tmp, local)
                 .await
                 .map_err(TermError::Io)?;
+            tmp_guard.armed = false;
 
             tracing::info!(
                 remote = remote,
@@ -278,9 +304,9 @@ impl SftpProvider {
         }
         .await;
 
-        // 失败清理：删除残留的临时文件（best-effort，忽略删除错误）
         if result.is_err() {
             let _ = tokio::fs::remove_file(&tmp).await;
+            tmp_guard.armed = false;
         }
 
         result
@@ -434,7 +460,14 @@ impl SftpProvider {
             // realpath 只做路径字符串规范化，某些 SFTP server 不验证最终组件是否存在；
             // stat 会真正查询 inode，不存在时返回 SSH_FX_NO_SUCH_FILE。
             let exists = match self.sftp.metadata(&current).await {
-                Ok(_) => true,
+                Ok(meta) => {
+                    if !meta.is_dir() {
+                        return Err(TermError::SftpError(format!(
+                            "sftp mkdir_p: '{current}' exists and is not a directory"
+                        )));
+                    }
+                    true
+                }
                 Err(SftpLibError::Status(s)) if s.status_code == StatusCode::NoSuchFile => false,
                 Err(e) => {
                     return Err(map_sftp_error(
@@ -500,9 +533,17 @@ impl SftpProvider {
             )));
         }
 
-        let meta = tokio::fs::symlink_metadata(local_dir)
-            .await
-            .map_err(TermError::Io)?;
+        // 根目录（depth == 0）允许是符号链接（如 macOS /tmp -> /private/tmp 或软链工作区），
+        // 子项仍保持不跟随符号链接
+        let meta = if depth == 0 {
+            tokio::fs::metadata(local_dir)
+                .await
+                .map_err(TermError::Io)?
+        } else {
+            tokio::fs::symlink_metadata(local_dir)
+                .await
+                .map_err(TermError::Io)?
+        };
         if !meta.is_dir() {
             return Err(TermError::InvalidArgument(format!(
                 "upload_dir: local path '{}' is not a directory",
@@ -526,8 +567,17 @@ impl SftpProvider {
                 format!("{remote_dir}/{name_str}")
             };
 
+            // 递归上传子项硬安全校验（堵住经 upload_dir 上传 authorized_keys / /proc / /sys，H-3）
+            if let Some(reason) = crate::application::path_policy::hard_safety_deny(
+                &remote_child,
+                crate::application::path_policy::RemoteOperation::Create,
+            ) {
+                return Err(TermError::RemotePathNotAllowed(format!(
+                    "{reason}（upload_dir child: '{remote_child}'）"
+                )));
+            }
+
             if file_type.is_symlink() {
-                // 与 download_dir 的跳过告警一致：跳过条目对调用方可见
                 tracing::warn!(local = ?local_child, "upload_dir: skipping symlink (not followed)");
                 skipped.push(SkippedEntry {
                     name: name_str.into_owned(),
@@ -543,10 +593,19 @@ impl SftpProvider {
                 ))
                 .await?;
                 count += sub.files_transferred;
-                skipped.extend(sub.skipped);
+                for mut s in sub.skipped {
+                    s.name = format!("{name_str}/{}", s.name);
+                    skipped.push(s);
+                }
             } else if file_type.is_file() {
                 self.upload(&local_child, &remote_child).await?;
                 count += 1;
+            } else {
+                tracing::warn!(local = ?local_child, "upload_dir: skipping special file (FIFO/socket/device)");
+                skipped.push(SkippedEntry {
+                    name: name_str.into_owned(),
+                    reason: "special file (FIFO/socket/device)".to_string(),
+                });
             }
         }
         Ok(DirTransferReport { files_transferred: count, skipped })
@@ -591,9 +650,10 @@ impl SftpProvider {
         let entries = self.list_dir(remote_dir).await?;
         let mut count = 0usize;
         let mut skipped: Vec<SkippedEntry> = Vec::new();
+        #[cfg(windows)]
+        let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
         for entry in entries {
-            // 远端 POSIX 文件名直拼 Windows 路径有注入风险（\ 变分隔符、: 变
-            // ADS、保留设备名异常），校验失败的条目跳过并告警（修复 P2-3）
+            // 远端 POSIX 文件名直拼 Windows 路径有注入风险，校验失败的条目跳过并告警
             if let Err(reason) = validate_local_entry_name(&entry.name) {
                 tracing::warn!(
                     remote = remote_dir,
@@ -606,6 +666,22 @@ impl SftpProvider {
                     reason: format!("invalid local filename: {reason}"),
                 });
                 continue;
+            }
+            #[cfg(windows)]
+            {
+                let lower = entry.name.to_lowercase();
+                if !seen_lower.insert(lower) {
+                    tracing::warn!(
+                        remote = remote_dir,
+                        name = %entry.name,
+                        "download_dir: skipping case-insensitive duplicate on Windows NTFS"
+                    );
+                    skipped.push(SkippedEntry {
+                        name: entry.name,
+                        reason: "case-insensitive filename collision on Windows".to_string(),
+                    });
+                    continue;
+                }
             }
             let remote_child = if remote_dir.ends_with('/') {
                 format!("{}{}", remote_dir, entry.name)
@@ -623,7 +699,10 @@ impl SftpProvider {
                 ))
                 .await?;
                 count += sub.files_transferred;
-                skipped.extend(sub.skipped);
+                for mut s in sub.skipped {
+                    s.name = format!("{}/{}", entry.name, s.name);
+                    skipped.push(s);
+                }
             } else if entry.is_file {
                 self.download(&remote_child, &local_child).await?;
                 count += 1;
@@ -659,51 +738,51 @@ impl SftpProvider {
 // 辅助函数
 // ───────────────────────────────────────────────────────────────────────────
 
-/// 远端临时文件路径（upload 原子写用）：与目标**同目录**（保证 rename 不跨
-/// 文件系统），命名 `<name>.termbridge-tmp-<pid>-<millis>`——pid + 毫秒时间戳
-/// 避免并发上传互相覆盖临时文件。
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 远端临时文件路径（upload 原子写用）：与目标同目录，pid + 毫秒 + 原子序号保证同毫秒唯一；
+/// 原文件名过长（>200 字节）时用短名防止触发 ENAMETOOLONG。
 fn remote_tmp_path(remote: &str) -> String {
     let (parent, name) = match remote.rfind('/') {
-        // 含 '/'：parent 保留末尾 '/'（remote="/a/f.txt" → parent="/a/", name="f.txt"）
         Some(pos) => (&remote[..pos + 1], &remote[pos + 1..]),
-        // 纯文件名（相对路径）：落在远端当前工作目录，仍与目标同目录
         None => ("", remote),
     };
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    format!("{parent}{name}.termbridge-tmp-{}-{millis}", std::process::id())
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    if name.len() > 200 {
+        format!("{parent}.tb-tmp-{pid}-{millis}-{seq}")
+    } else {
+        format!("{parent}{name}.termbridge-tmp-{pid}-{millis}-{seq}")
+    }
 }
 
-/// 本地临时文件路径（download 原子写用）：`<local>.termbridge-tmp-<pid>-<millis>`。
-///
-/// 与 `remote_tmp_path` 同策略——pid + 毫秒时间戳避免并发下载同一目标时
-/// 互相覆盖临时文件（旧固定名 `.termbridge.tmp` 会互踩）。
+/// 本地临时文件路径（download 原子写用）：保留 OsString 原始编码（避免 Linux 非 UTF-8 损坏），
+/// 附加原子序号防同毫秒碰撞，过长文件名自动用短临时名避开 ENAMETOOLONG / MAX_PATH。
 fn local_tmp_path(local: &Path) -> PathBuf {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    format!(
-        "{}.termbridge-tmp-{}-{millis}",
-        local.to_string_lossy(),
-        std::process::id()
-    )
-    .into()
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let name_len = local.file_name().map(|n| n.len()).unwrap_or(0);
+    if name_len > 200 {
+        return local.with_file_name(format!(".tb-tmp-{pid}-{millis}-{seq}"));
+    }
+    let mut os = local.as_os_str().to_os_string();
+    os.push(format!(".termbridge-tmp-{pid}-{millis}-{seq}"));
+    PathBuf::from(os)
 }
 
-/// 用临时文件替换远端目标（upload 原子写的最后一步）。
-///
-/// 优先直接 rename（目标不存在，或服务器允许覆盖 rename 时一步完成）；
-/// OpenSSH sftp-server 对目标已存在的 `SSH_FXP_RENAME` 返回 `SSH_FX_FAILURE`
-/// （russh-sftp 2.4 不支持 `posix-rename@openssh.com` 原子覆盖），此时删除旧
-/// 目标后再 rename。回退仅在明确收到 `Failure` 时触发——其他错误（NoSuchFile /
-/// PermissionDenied 等）直接上报，不动目标，避免误删。
 async fn replace_remote_file(
     sftp: &SftpSession,
     tmp: &str,
     remote: &str,
+    old_removed: &mut bool,
 ) -> Result<(), TermError> {
     match sftp.rename(tmp, remote).await {
         Ok(()) => Ok(()),
@@ -715,9 +794,15 @@ async fn replace_remote_file(
             sftp.remove_file(remote)
                 .await
                 .map_err(|e| map_sftp_error(e, &format!("sftp upload remove old '{remote}'")))?;
-            sftp.rename(tmp, remote)
-                .await
-                .map_err(|e| map_sftp_error(e, &format!("sftp upload rename '{tmp}' -> '{remote}'")))?;
+            *old_removed = true;
+            sftp.rename(tmp, remote).await.map_err(|e| {
+                map_sftp_error(
+                    e,
+                    &format!(
+                        "sftp upload rename '{tmp}' -> '{remote}' failed after removing old target (uploaded copy preserved at '{tmp}')"
+                    ),
+                )
+            })?;
             Ok(())
         }
         Err(e) => Err(map_sftp_error(
@@ -727,15 +812,6 @@ async fn replace_remote_file(
     }
 }
 
-/// 校验远端条目名对**本地**文件系统（Windows 语义优先）是否安全（修复 P2-3）。
-///
-/// 远端 POSIX 文件名会被直接 `local_dir.join(name)` 拼进 Windows 路径：
-/// - `\` 会变成路径分隔符（目录穿越）
-/// - `:` 会变成 NTFS 备用数据流（ADS）
-/// - 保留设备名（CON / NUL / COM1 …，不分大小写，含 `CON.txt` 形式）行为异常
-/// - 控制字符 / 尾部点与空格会被 Windows 静默丢弃或产生不可访问的路径
-///
-/// 返回 `Err(原因)` 表示该条目应跳过（下载方收集并告警）。
 fn validate_local_entry_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("empty name".to_string());
@@ -743,7 +819,7 @@ fn validate_local_entry_name(name: &str) -> Result<(), String> {
     if name == "." || name == ".." {
         return Err(format!("relative path component '{name}'"));
     }
-    // 路径分隔符 / NTFS ADS 分隔符
+    // 路径分隔符 / NTFS ADS / Win32 禁用字符（< > " | ? *）
     if name.contains('\\') {
         return Err("contains backslash".to_string());
     }
@@ -753,6 +829,9 @@ fn validate_local_entry_name(name: &str) -> Result<(), String> {
     if name.contains(':') {
         return Err("contains colon (NTFS alternate data stream)".to_string());
     }
+    if name.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
+        return Err("contains Windows-forbidden character (< > \" | ? *)".to_string());
+    }
     // 控制字符（含 DEL）
     if name.chars().any(|c| c.is_control()) {
         return Err("contains control characters".to_string());
@@ -761,12 +840,12 @@ fn validate_local_entry_name(name: &str) -> Result<(), String> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err("ends with dot or space".to_string());
     }
-    // 保留设备名：取第一个 '.' 之前的主名（CON.txt、NUL.tar.gz 同样命中）
+    // 保留设备名：取第一个 '.' 之前的主名并去尾部空格（同时拦 CON.txt 与 "CON .txt"）
     const RESERVED: [&str; 22] = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
         "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     if RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)) {
         return Err(format!("reserved device name '{stem}'"));
     }
@@ -813,12 +892,19 @@ impl SftpCanonicalize for SftpProvider {
 
     /// 远端 home：复用当前通道 `realpath("~")`，结果按通道缓存。
     ///
-    /// OpenSSH sftp-server 支持 `~` 展开；解析失败（非 OpenSSH / chroot 等）
-    /// 返回 None，路径策略会拒绝含 `~` 的请求并提示用绝对路径。
+    /// 解析远端用户 home 目录（通道级缓存）。
+    ///
+    /// 优先使用 OpenSSH `expand-path@openssh.com` 扩展展开 `~`；不支持该扩展时
+    /// 回退 `canonicalize(".")`（SFTP v3 规范初始工作目录即为登录用户 home），
+    /// 修复标准 OpenSSH `SSH_FXP_REALPATH("~")` 必然返回 `NO_SUCH_FILE` 的问题（P0-8）。
     async fn home(&self) -> Option<String> {
         self.home
             .get_or_init(|| async {
-                self.sftp.canonicalize("~").await.ok().and_then(|h| {
+                let resolved = match self.sftp.expand_path("~").await {
+                    Ok(Some(h)) => Some(h),
+                    _ => self.sftp.canonicalize(".").await.ok(),
+                };
+                resolved.and_then(|h| {
                     let h = h.trim_end_matches('/').to_string();
                     if h.is_empty() { None } else { Some(h) }
                 })
@@ -943,9 +1029,11 @@ mod tests {
         // 常规路径：与目标同目录，名字保留
         let tmp = remote_tmp_path("/home/u/deploy/app.tar.gz");
         assert!(tmp.starts_with("/home/u/deploy/app.tar.gz.termbridge-tmp-"));
-        // 含 pid 与毫秒两段后缀
+        // 含 pid、毫秒、原子序号三段数字后缀
         let rest = tmp.strip_prefix("/home/u/deploy/app.tar.gz.termbridge-tmp-").unwrap();
-        assert_eq!(rest.split('-').count(), 2);
+        let parts: Vec<&str> = rest.split('-').collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())));
 
         // 根目录下的文件
         let tmp = remote_tmp_path("/foo");

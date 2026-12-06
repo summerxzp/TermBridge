@@ -53,7 +53,7 @@ pub fn check_for_updates() {
             // stderr（MCP stdio 通道留 stdout；CLI 无 tracing subscriber 也可见）
             eprintln!(
                 "\nTermBridge 更新可用：当前 v{CURRENT_VERSION} → v{latest}\n\
-                 请到 GitHub Releases 下载：https://github.com/{REPO_OWNER}/{REPO_NAME}/releases\n\
+                 升级方式：npx -y @summerxzp/termbridge-mcp@latest 或到 GitHub Releases 下载：https://github.com/{REPO_OWNER}/{REPO_NAME}/releases\n\
                  禁用检查：{UPDATE_CHECK_ENV}=1\n",
                 latest = c.version,
             );
@@ -120,17 +120,38 @@ fn write_cache(path: &Path, version: String) {
         let _ = fs::create_dir_all(parent);
     }
     let cache = UpdateCache { version, checked_at_unix: now_unix() };
-    let _ = fs::write(path, serde_json::to_vec(&cache).unwrap_or_default());
+    let Ok(bytes) = serde_json::to_vec(&cache) else {
+        return;
+    };
+    // 原子写入：唯一临时文件 + rename，避免并发启动时产生半截 JSON
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{CACHE_FILE}.tmp-{}-{seq}",
+        std::process::id(),
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    if fs::write(&tmp_path, &bytes).is_ok() {
+        if fs::rename(&tmp_path, path).is_err() {
+            // Windows 目标文件可能正被并发读锁住，退回直接覆盖并清理临时文件
+            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::write(path, &bytes);
+        }
+    }
 }
 
 /// 查询 GitHub Releases 最新版 tag（返回去掉前导 v 的版本号）
 fn fetch_latest_version() -> anyhow::Result<String> {
     let url =
         format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest");
-    let response = ureq::get(&url)
+    let agent = ureq::AgentBuilder::new()
+        .try_proxy_from_env(true)
+        .timeout(FETCH_TIMEOUT)
+        .build();
+    let response = agent
+        .get(&url)
         .set("User-Agent", "termbridge-update-check")
         .set("Accept", "application/vnd.github+json")
-        .timeout(FETCH_TIMEOUT)
         .call()?;
     let body: serde_json::Value = serde_json::from_str(&response.into_string()?)?;
     let tag = body

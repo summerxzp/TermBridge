@@ -164,6 +164,28 @@ impl OutputRingBuffer {
         read_since_inner(&g, cursor, None).0
     }
 
+    /// 读取 cursor 之后的所有数据并原子返回 (data, new_cursor, is_truncated)。
+    /// 用于 wait_for / settle 准确单调推进 mark_cursor，避免 RingBuffer 溢出后游标错乱
+    /// 或并发写入被静默跳过（C1）。
+    pub fn read_since_with_cursor(&self, cursor: u64) -> (Vec<u8>, u64, bool) {
+        let g = self.inner.lock();
+        let (out, new_cursor) = read_since_inner(&g, cursor, None);
+        let truncated = Self::is_truncated_inner(&g, cursor);
+        (out, new_cursor, truncated)
+    }
+
+    /// 零拷贝检查 cursor 之后最新尾部是否像 shell prompt（供 settle 驱动使用，避免 50ms 克隆 1MiB）。
+    pub fn has_new_output_and_prompt(&self, cursor: u64) -> (bool, bool) {
+        let g = self.inner.lock();
+        if cursor >= g.written {
+            return (false, false);
+        }
+        // 只读最后 16 字节即可做 prompt 后缀检测
+        let tail_start = g.written.saturating_sub(16).max(cursor);
+        let (tail, _) = read_since_inner(&g, tail_start, None);
+        (true, has_prompt_suffix(&tail))
+    }
+
     /// 读取 cursor 之后的数据，最多 max_bytes（纯读，无副作用）。
     /// 返回 (output, new_cursor, has_more, is_truncated)。
     pub fn read_since_max(&self, cursor: u64, max_bytes: usize) -> ReadSinceResult {
@@ -272,7 +294,45 @@ fn read_since_inner(
         phys = (phys + n) % g.size;
         read += n;
     }
-    (out, start + to_read as u64)
+    // 分页截断时（has_more 且页长 > 3）：若页尾恰好切在多字节 UTF-8 字符中间，
+    // 回退 1–3 字节对齐到完整 UTF-8 边界，避免中文/制表符跨页损坏成 U+FFFD（C2）。
+    if max_bytes.is_some() && to_read < available && out.len() > 3 {
+        let trim = trailing_incomplete_utf8_len(&out);
+        if trim > 0 && trim < out.len() {
+            out.truncate(out.len() - trim);
+        }
+    }
+    let actual = out.len() as u64;
+    (out, start + actual)
+}
+
+/// 若字节切片尾部是未闭合的 UTF-8 多字节序列（1–3 字节），返回需要回退的字节数；否则 0。
+fn trailing_incomplete_utf8_len(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    if len == 0 || bytes[len - 1] < 0x80 {
+        return 0;
+    }
+    // 最多往前找 3 字节寻找 lead byte（0xC0..=0xF7）
+    let back_limit = len.min(3);
+    for back in 1..=back_limit {
+        let b = bytes[len - back];
+        if (b & 0xC0) != 0x80 {
+            let expected = if b < 0x80 {
+                1
+            } else if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                // 非法 lead byte，不回退
+                return 0;
+            };
+            return if back < expected { back } else { 0 };
+        }
+    }
+    0
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -324,7 +384,6 @@ pub enum ReadMode {
 // ───────────────────────────────────────────────────────────────────────────
 
 /// settle 检测参数（§5.3 默认模式）
-const SETTLE_POLL_MS: u64 = 50;
 const SETTLE_THRESHOLD_MS: u64 = 300;
 const DEFAULT_TIMEOUT_SECS: u64 = 5;
 const MAX_TIMEOUT_SECS: u64 = 60;
@@ -415,7 +474,7 @@ impl OutputEngine {
             let max = params.max_bytes.unwrap_or(DEFAULT_READ_MAX_BYTES);
             let r = self.buffer.read_since_max(cursor, max);
             let output = if params.strip_ansi {
-                self.strip_since_page(cursor, r.new_cursor, r.output)
+                self.strip_since_page(cursor, r.new_cursor, r.is_truncated, r.output)
             } else {
                 r.output
             };
@@ -433,45 +492,56 @@ impl OutputEngine {
         // 模式 2：tail_lines（peek，不推进任何 cursor）
         if let Some(n) = params.tail_lines {
             let n = n.min(MAX_TAIL_LINES);
-            let output = strip_stateless(params.strip_ansi, self.buffer.tail(n));
+            let raw = strip_stateless(params.strip_ansi, self.buffer.tail(n));
+            let (output, capped) = cap_tail_output(raw, params.max_bytes);
             return ReadOutputResult {
                 output,
                 cursor: self.mark_cursor(),
                 has_more: false,
-                is_truncated: false,
+                is_truncated: capped,
                 matched: false,
                 timed_out: false,
                 mode: ReadMode::Tail,
             };
         }
 
-        // 模式 3：wait_for（阻塞匹配）
+        // 模式 3：wait_for（阻塞匹配；strip_ansi 在匹配前生效，让带色输出能命中纯文本模式）
         if let Some(pattern) = params.wait_for {
-            let mut result = self
-                .read_with_wait_for(pattern, params.context_lines, dur)
+            return self
+                .read_with_wait_for(
+                    pattern,
+                    params.context_lines,
+                    params.strip_ansi,
+                    params.max_bytes,
+                    dur,
+                )
                 .await;
-            result.output = strip_stateless(params.strip_ansi, result.output);
-            return result;
         }
 
         // 模式 4：默认 settle
         let mut result = self.read_with_settle(dur).await;
         result.output = strip_stateless(params.strip_ansi, result.output);
+        let (capped_out, capped) = cap_tail_output(result.output, params.max_bytes);
+        result.output = capped_out;
+        result.is_truncated = result.is_truncated || capped;
         result
     }
 
-    // ── strip_ansi 状态化剥离（修复 P1-11b）──────────────────────────
+    // ── strip_ansi 状态化剥离（修复 P1-11b + C2）──────────────────────────
 
-    /// since_cursor 页的状态化 ANSI 剥离。
-    ///
-    /// 仅当本次读取起点与上次剥离结束位置完全一致（顺序分页）且起点未被环形
-    /// 覆盖时，拼接上次遗留的不完整序列前缀；否则（任意 since / 并发 peek /
-    /// 数据已被环形覆盖）退化为无状态剥离（best-effort），且**不更新**续接状态，
-    /// 保证原分页流之后仍可正确续接。
-    fn strip_since_page(&self, read_start: u64, read_end: u64, page: Vec<u8>) -> Vec<u8> {
+    fn strip_since_page(
+        &self,
+        read_start: u64,
+        read_end: u64,
+        is_truncated: bool,
+        page: Vec<u8>,
+    ) -> Vec<u8> {
         let mut carry = self.strip_carry.lock();
-        let contiguous =
-            !self.buffer.is_truncated(read_start) && (!carry.armed || carry.next_cursor == read_start);
+        // 若旧 carry.next_cursor 已被环形缓冲覆盖，自动复位重新 arm（防永久锁死，C2）
+        if carry.armed && self.buffer.is_truncated(carry.next_cursor) {
+            *carry = StripCarry::default();
+        }
+        let contiguous = !is_truncated && (!carry.armed || carry.next_cursor == read_start);
         if !contiguous {
             return strip_control_sequences(&page);
         }
@@ -491,95 +561,100 @@ impl OutputEngine {
         &self,
         pattern: String,
         context_lines: Option<usize>,
+        strip_ansi: bool,
+        max_bytes: Option<usize>,
         dur: Duration,
     ) -> ReadOutputResult {
         let context_lines = context_lines.unwrap_or(0).min(MAX_CONTEXT_LINES);
         let mark = self.mark_cursor();
 
-        // 正则编译，失败回退纯文本 contains（契约 5）
-        let re = regex::Regex::new(&pattern).ok();
+        // 使用 regex::bytes::Regex（支持非 UTF-8 / 截断多字节流，C1），并限制编译内存 1 MiB
+        let re = regex::bytes::RegexBuilder::new(&pattern)
+            .size_limit(1024 * 1024)
+            .build()
+            .ok();
         let plain = pattern.as_bytes();
 
-        // ① 先订阅 written watch（记录当前 written 为"已见"），再扫已有 unread。
-        //    顺序保证不丢唤醒（修复 P3-1）：订阅前的写入由 ② 的 scan 覆盖，
-        //    订阅后、scan 前的写入由 changed() 捕获（watch 每个接收者独立记录
-        //    已见值，并发多个 waiter 不会互相抢走唤醒）。
+        // ① 先订阅 written watch，再扫已有 unread（保证不丢唤醒）
         let mut written_rx = self.buffer.subscribe_written();
 
-        // ② 扫已有 unread（mark → written）
-        let existing = self.buffer.read_since(mark);
+        // ② 扫已有 unread（mark → new_cursor 原子快照）
+        let (existing_raw, snap_cursor, truncated) = self.buffer.read_since_with_cursor(mark);
+        let existing = strip_stateless(strip_ansi, existing_raw);
         if let Some(m) = match_pattern(&existing, re.as_ref(), plain) {
-            // 命中 → 推进 mark 到最新（契约 5：命中推进）
-            let latest = self.buffer.written();
-            *self.mark_cursor.lock() = latest;
+            // 命中 → 单调推进 mark 到本次快照的真实游标（不丢快照后的并发新字节）
+            {
+                let mut g = self.mark_cursor.lock();
+                *g = (*g).max(snap_cursor);
+            }
             let context = extract_context(&existing, m, context_lines);
             return ReadOutputResult {
                 output: context,
-                cursor: latest,
+                cursor: snap_cursor,
                 has_more: false,
-                is_truncated: self.buffer.is_truncated(mark),
+                is_truncated: truncated,
                 matched: true,
                 timed_out: false,
                 mode: ReadMode::WaitFor,
             };
         }
 
-        // ② 未命中 → 等待新 output，重新扫
-        // last_mark 始终保持为初始 mark，每次全量扫（mark → written）
-        // 这样不会漏掉跨 chunk 的匹配；命中才推进 mark，超时不推进（契约 5）
+        // ③ 未命中 → 等待新 output，重新扫
         let deadline = tokio::time::sleep(dur);
         tokio::pin!(deadline);
         loop {
             tokio::select! {
                 _ = &mut deadline => {
-                    // 超时 → 不推进 mark（契约 5：超时不推进，留作后续 read_output 的未读数据）
-                    // 返回当前已扫 unread 供调用方观察，但 mark_cursor 保持原位
-                    let unread = self.buffer.read_since(mark);
-                    let has_more = !unread.is_empty();
+                    // 超时 → 不推进 mark（契约 5），返回当前 unread（受上下文上限保护）
+                    let (unread_raw, _, truncated) = self.buffer.read_since_with_cursor(mark);
+                    let has_more = !unread_raw.is_empty();
+                    let unread_clean = strip_stateless(strip_ansi, unread_raw);
+                    let (unread_capped, capped) = cap_tail_output(unread_clean, max_bytes);
                     return ReadOutputResult {
-                        output: unread,
+                        output: unread_capped,
                         cursor: mark,
                         has_more,
-                        is_truncated: self.buffer.is_truncated(mark),
+                        is_truncated: truncated || capped,
                         matched: false,
                         timed_out: true,
                         mode: ReadMode::WaitFor,
                     };
                 }
                 res = written_rx.changed() => {
-                    // 新数据到达（watch 永不丢更新），全量重扫（mark → written）。
-                    // 发送端随 OutputRingBuffer 存活，Err（发送端已 drop）实际不可达；
-                    // 保险起见按超时返回（不推进 mark，同时避免 Err 分支忙转）。
                     if res.is_err() {
-                        let unread = self.buffer.read_since(mark);
-                        let has_more = !unread.is_empty();
+                        let (unread_raw, _, truncated) = self.buffer.read_since_with_cursor(mark);
+                        let has_more = !unread_raw.is_empty();
+                        let unread_clean = strip_stateless(strip_ansi, unread_raw);
+                        let (unread_capped, capped) = cap_tail_output(unread_clean, max_bytes);
                         return ReadOutputResult {
-                            output: unread,
+                            output: unread_capped,
                             cursor: mark,
                             has_more,
-                            is_truncated: self.buffer.is_truncated(mark),
+                            is_truncated: truncated || capped,
                             matched: false,
                             timed_out: true,
                             mode: ReadMode::WaitFor,
                         };
                     }
-                    let unread = self.buffer.read_since(mark);
+                    let (unread_raw, snap_cursor, truncated) =
+                        self.buffer.read_since_with_cursor(mark);
+                    let unread = strip_stateless(strip_ansi, unread_raw);
                     if let Some(m) = match_pattern(&unread, re.as_ref(), plain) {
-                        // 命中 → 推进 mark 到最新（契约 5：命中推进）
-                        let latest = self.buffer.written();
-                        *self.mark_cursor.lock() = latest;
+                        {
+                            let mut g = self.mark_cursor.lock();
+                            *g = (*g).max(snap_cursor);
+                        }
                         let context = extract_context(&unread, m, context_lines);
                         return ReadOutputResult {
                             output: context,
-                            cursor: latest,
+                            cursor: snap_cursor,
                             has_more: false,
-                            is_truncated: self.buffer.is_truncated(mark),
+                            is_truncated: truncated,
                             matched: true,
                             timed_out: false,
                             mode: ReadMode::WaitFor,
                         };
                     }
-                    // 未命中，继续等下一批数据
                 }
             }
         }
@@ -589,60 +664,110 @@ impl OutputEngine {
 
     async fn read_with_settle(&self, dur: Duration) -> ReadOutputResult {
         let mark = self.mark_cursor();
-        let mut last_output = self.buffer.read_since(mark);
-        let mut last_change = tokio::time::Instant::now();
-
-        let poll = Duration::from_millis(SETTLE_POLL_MS);
         let threshold = Duration::from_millis(SETTLE_THRESHOLD_MS);
         let deadline = tokio::time::sleep(dur);
         tokio::pin!(deadline);
 
+        // 事件驱动（基于 written_rx watch + 300ms 静默定时器），彻底消除每 50ms 克隆
+        // 1 MiB 缓冲的内存抖动；仅在真正 settled / prompt / timeout 时一次性读取缓冲，
+        // 并用真实 new_cursor 单调更新 mark_cursor（修复 RingBuffer 溢出重复循环，C1）。
+        let mut written_rx = self.buffer.subscribe_written();
+
+        // 若调用前已有新输出且以 prompt 结尾，立即返回
+        let (mut has_data, initial_prompt) = self.buffer.has_new_output_and_prompt(mark);
+        if has_data && initial_prompt {
+            let (out, new_cursor, truncated) = self.buffer.read_since_with_cursor(mark);
+            {
+                let mut g = self.mark_cursor.lock();
+                *g = (*g).max(new_cursor);
+            }
+            return ReadOutputResult {
+                output: out,
+                cursor: new_cursor,
+                has_more: false,
+                is_truncated: truncated,
+                matched: false,
+                timed_out: false,
+                mode: ReadMode::Settle,
+            };
+        }
+
+        let settle_timer = tokio::time::sleep(threshold);
+        tokio::pin!(settle_timer);
+
         loop {
             tokio::select! {
                 _ = &mut deadline => {
-                    // 超时 → 推进 mark，返回当前 output
-                    let out = self.buffer.read_since(mark);
-                    let len = out.len() as u64;
-                    *self.mark_cursor.lock() = mark + len;
+                    let (out, new_cursor, truncated) = self.buffer.read_since_with_cursor(mark);
+                    {
+                        let mut g = self.mark_cursor.lock();
+                        *g = (*g).max(new_cursor);
+                    }
                     return ReadOutputResult {
                         output: out,
-                        cursor: mark + len,
+                        cursor: new_cursor,
                         has_more: false,
-                        is_truncated: self.buffer.is_truncated(mark),
+                        is_truncated: truncated,
                         matched: false,
                         timed_out: true,
                         mode: ReadMode::Settle,
                     };
                 }
-                _ = tokio::time::sleep(poll) => {
-                    // 50ms 轮询
-                    let current = self.buffer.read_since(mark);
-                    if current.is_empty() {
-                        // 空输出永不 settled（契约：避免命令还没产出就提前返回）
-                        continue;
+                _ = &mut settle_timer, if has_data => {
+                    let (out, new_cursor, truncated) = self.buffer.read_since_with_cursor(mark);
+                    {
+                        let mut g = self.mark_cursor.lock();
+                        *g = (*g).max(new_cursor);
                     }
-                    let len = current.len() as u64;
-                    let is_prompt = has_prompt_suffix(&current);
-                    let settled = if current != last_output {
-                        // 输出变化 → 更新 last_change，clone 避免后续借用冲突
-                        last_output = current.clone();
-                        last_change = tokio::time::Instant::now();
-                        false
-                    } else {
-                        // 输出未变 → 检查是否稳定 ≥ 300ms
-                        last_change.elapsed() >= threshold
+                    return ReadOutputResult {
+                        output: out,
+                        cursor: new_cursor,
+                        has_more: false,
+                        is_truncated: truncated,
+                        matched: false,
+                        timed_out: false,
+                        mode: ReadMode::Settle,
                     };
-                    if settled || is_prompt {
-                        *self.mark_cursor.lock() = mark + len;
+                }
+                res = written_rx.changed() => {
+                    if res.is_err() {
+                        let (out, new_cursor, truncated) = self.buffer.read_since_with_cursor(mark);
+                        {
+                            let mut g = self.mark_cursor.lock();
+                            *g = (*g).max(new_cursor);
+                        }
                         return ReadOutputResult {
-                            output: current,
-                            cursor: mark + len,
+                            output: out,
+                            cursor: new_cursor,
                             has_more: false,
-                            is_truncated: self.buffer.is_truncated(mark),
+                            is_truncated: truncated,
                             matched: false,
-                            timed_out: false,
+                            timed_out: true,
                             mode: ReadMode::Settle,
                         };
+                    }
+                    let (now_has_data, is_prompt) = self.buffer.has_new_output_and_prompt(mark);
+                    if now_has_data {
+                        has_data = true;
+                        if is_prompt {
+                            let (out, new_cursor, truncated) =
+                                self.buffer.read_since_with_cursor(mark);
+                            {
+                                let mut g = self.mark_cursor.lock();
+                                *g = (*g).max(new_cursor);
+                            }
+                            return ReadOutputResult {
+                                output: out,
+                                cursor: new_cursor,
+                                has_more: false,
+                                is_truncated: truncated,
+                                matched: false,
+                                timed_out: false,
+                                mode: ReadMode::Settle,
+                            };
+                        }
+                        // 输出有变化：重置 300ms 静默计时器
+                        settle_timer.as_mut().reset(tokio::time::Instant::now() + threshold);
                     }
                 }
             }
@@ -650,15 +775,27 @@ impl OutputEngine {
     }
 }
 
+/// 保护 AI Agent 上下文窗口：对 settle / tail / wait_for 超时输出施加字节上限
+/// （显式 max_bytes 优先，缺省 256 KiB；超限时保留最新尾部并按 UTF-8 起点对齐）。
+fn cap_tail_output(data: Vec<u8>, max_bytes: Option<usize>) -> (Vec<u8>, bool) {
+    const DEFAULT_UNPAGED_CAP: usize = 256 * 1024;
+    let limit = max_bytes.unwrap_or(DEFAULT_UNPAGED_CAP);
+    if limit == 0 || data.len() <= limit {
+        return (data, false);
+    }
+    let mut start = data.len() - limit;
+    // 若切在 UTF-8 续字节（0x80..=0xBF）中间，向前跳到下一个完整字符起点
+    while start < data.len() && (data[start] & 0xC0) == 0x80 {
+        start += 1;
+    }
+    (data[start..].to_vec(), true)
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // 辅助函数
 // ───────────────────────────────────────────────────────────────────────────
 
 /// 无状态 ANSI 剥离（tail / wait_for / settle 模式用）。
-///
-/// 这些模式没有"顺序分页"语义（wait_for 扫描的是 mark → written 全量、
-/// tail 是 peek、settle 依赖 poll），跨页截断的序列按 best-effort 处理，
-/// 与旧 server.rs 的行为一致。
 fn strip_stateless(strip: bool, data: Vec<u8>) -> Vec<u8> {
     if strip {
         strip_control_sequences(&data)
@@ -674,30 +811,20 @@ struct Match {
 }
 
 /// 在 data 中匹配正则或纯文本。返回第一个匹配的字节区间。
-fn match_pattern(data: &[u8], re: Option<&regex::Regex>, plain: &[u8]) -> Option<Match> {
-    /// 把字节位置包成 Match 区间
-    fn pos_to_match(pos: usize, plain_len: usize) -> Match {
-        Match {
-            start: pos,
-            end: pos + plain_len,
-        }
-    }
-
+///
+/// 修复 C1：使用 `regex::bytes::Regex`，既能在含非 UTF-8 / 截断多字节的缓冲区中正常匹配，
+/// 又不会在正则未命中时误落入 `find_subslice` 字面子串匹配。
+fn match_pattern(data: &[u8], re: Option<&regex::bytes::Regex>, plain: &[u8]) -> Option<Match> {
     if let Some(re) = re {
-        // 正则匹配（需要 str）
-        if let Ok(s) = std::str::from_utf8(data) {
-            if let Some(m) = re.find(s) {
-                return Some(Match {
-                    start: m.start(),
-                    end: m.end(),
-                });
-            }
-        }
-        // 非 UTF-8 数据，正则无法匹配，回退 contains
-        find_subslice(data, plain).map(|pos| pos_to_match(pos, plain.len()))
+        re.find(data).map(|m| Match {
+            start: m.start(),
+            end: m.end(),
+        })
     } else {
-        // 纯文本 contains
-        find_subslice(data, plain).map(|pos| pos_to_match(pos, plain.len()))
+        find_subslice(data, plain).map(|pos| Match {
+            start: pos,
+            end: pos + plain.len(),
+        })
     }
 }
 
@@ -1385,5 +1512,91 @@ mod tests {
         let r2 = t2.await.unwrap();
         assert!(r1.matched, "waiter 1 应命中");
         assert!(r2.matched, "waiter 2 应命中");
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_valid_regex_does_not_fallback_to_literal() {
+        // 合法正则 `a.*b` 不应因为未匹配而误把字面量 `a.*b` 之外或本身当子串回退；
+        // 反之，只有字面量 `a.*b` 出现时正则 `a.*b` 也能匹配，而 `foo|bar` 不会去匹配字面量 `foo|bar` 的特殊情况：
+        // 用 `^NEVER$` 验证未命中时返回 matched=false（哪怕文本里正好含字面量 `^NEVER$`）。
+        let engine = mk_engine(64 * 1024);
+        engine.buffer().write(b"prefix ^NEVER$ suffix\n");
+        let r = engine
+            .read_output(ReadOutputParams {
+                wait_for: Some("^NEVER$".to_string()),
+                timeout_secs: Some(1),
+                ..Default::default()
+            })
+            .await;
+        assert!(!r.matched);
+        assert!(r.timed_out);
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_regex_works_on_non_utf8_bytes() {
+        let engine = mk_engine(64 * 1024);
+        engine.buffer().write(b"\xff\xfe__TB_DONE__:abc:0\n");
+        let r = engine
+            .read_output(ReadOutputParams {
+                wait_for: Some("__TB_DONE__:[a-z]+:[0-9]+".to_string()),
+                timeout_secs: Some(1),
+                ..Default::default()
+            })
+            .await;
+        assert!(r.matched);
+    }
+
+    #[tokio::test]
+    async fn test_settle_after_ring_overflow_advances_cursor_monotonically() {
+        // RingBuffer 仅 32 字节（new_raw 不 clamp），写入 100 字节后覆盖旧内容：
+        // settle 读完应把 mark_cursor 推进到 written=100，不会滞留在旧偏移重复读
+        let engine = OutputEngine::from_buffer(OutputRingBuffer::new_raw(32));
+        engine.buffer().write(&[b'x'; 100]);
+        let r1 = engine
+            .read_output(ReadOutputParams {
+                timeout_secs: Some(1),
+                ..Default::default()
+            })
+            .await;
+        assert!(r1.is_truncated);
+        assert_eq!(r1.cursor, 100);
+        // 紧接着再读（无新输出）：应返回空（timed_out=true），不会再次吐出旧数据
+        let r2 = engine
+            .read_output(ReadOutputParams {
+                timeout_secs: Some(1),
+                ..Default::default()
+            })
+            .await;
+        assert!(r2.output.is_empty());
+        assert_eq!(r2.cursor, 100);
+    }
+
+    #[tokio::test]
+    async fn test_since_cursor_aligns_multibyte_utf8_at_page_boundary() {
+        let engine = mk_engine(4096);
+        // "你好世界" = 12 字节（每个汉字 3 字节）
+        engine.buffer().write("你好世界".as_bytes());
+        // max_bytes = 5 会落在第 2 个汉字中间 → 应回退到第 1 个汉字结尾（3 字节）
+        let r1 = engine
+            .read_output(ReadOutputParams {
+                since_cursor: Some(0),
+                max_bytes: Some(5),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(std::str::from_utf8(&r1.output).unwrap(), "你");
+        assert_eq!(r1.cursor, 3);
+        assert!(r1.has_more);
+
+        let r2 = engine
+            .read_output(ReadOutputParams {
+                since_cursor: Some(r1.cursor),
+                max_bytes: Some(100),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(std::str::from_utf8(&r2.output).unwrap(), "好世界");
+        assert_eq!(r2.cursor, 12);
+        assert!(!r2.has_more);
     }
 }

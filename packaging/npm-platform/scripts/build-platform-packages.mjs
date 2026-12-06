@@ -95,7 +95,7 @@ for (const { key, staging } of args.platforms) {
     } else if (existsSync(path.join(destDir, `${cmd}.exe`))) {
       // Windows staging：生成无扩展名 shim（CJS，spawnSync 同目录 .exe，
       // 透传 stdio / 退出码 / 信号语义），bin 指向 shim
-      const shim = `#!/usr/bin/env node\n// npm bin 不允许 .exe 值：shim 转发到同目录 ${cmd}.exe\nconst { spawnSync } = require('child_process');\nconst path = require('path');\nconst exe = path.join(__dirname, '${cmd}.exe');\nconst r = spawnSync(exe, process.argv.slice(2), { stdio: 'inherit' });\nif (r.error) { console.error('${cmd}.exe 启动失败:', r.error.message); process.exit(1); }\nprocess.exit(r.status === null ? 1 : r.status);\n`;
+      const shim = `#!/usr/bin/env node\n// npm bin 不允许 .exe 值：异步 shim 转发到同目录 ${cmd}.exe\nconst { spawn } = require('child_process');\nconst path = require('path');\nconst exe = path.join(__dirname, '${cmd}.exe');\nconst child = spawn(exe, process.argv.slice(2), { stdio: 'inherit' });\nprocess.on('SIGINT', () => { ${cmd === 'termbridge' ? '' : "try { child.kill('SIGINT'); } catch (_) {}"} });\nprocess.on('SIGTERM', () => { try { child.kill('SIGTERM'); } catch (_) {} });\nchild.on('error', (e) => { console.error('${cmd}.exe 启动失败:', e.message); process.exit(1); });\nchild.on('exit', (code) => { process.exit(code === null ? 1 : code); });\n`;
       writeFileSync(path.join(destDir, cmd), shim);
       binEntries[cmd] = `./${cmd}`;
     }
@@ -109,7 +109,7 @@ for (const { key, staging } of args.platforms) {
     name: `${SCOPE}/termbridge-${key}`,
     version: args.version,
     description: `TermBridge runtime for ${key} (完整 release 目录，含 trio 二进制 / resources/agentd / SKILL.md)`,
-    license: 'Apache-2.0',
+    license: 'MIT',
     // OIDC trusted publishing 的 provenance 校验硬性要求 repository.url
     // 与 GitHub 仓库一致；且必须用 git+https://...git 完整格式——纯 https
     // 会被 npm 当 shorthand 解析成相对路径（v0.3.1 第三次实测：

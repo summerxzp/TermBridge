@@ -194,25 +194,80 @@ impl PathPolicy {
         }
 
         // 2. canonicalize（解析 .. / . / symlink 为绝对路径）
-        //    文件不存在 → 检查父目录
+        //    仅在目标不存在（NotFound 且非悬空 symlink）时向上回溯到最近已存在祖先目录：
+        //    - 支持单文件名相对路径（如 "out.bin" → 父目录 "" 视为 "."）
+        //    - 支持 sftp_transfer_dir 自动创建多级不存在子目录（如 "<cwd>/a/b/c"）
+        //    - 拒绝 PermissionDenied / InvalidInput / 悬空 symlink 等非 NotFound 错误
         let canonical = match std::fs::canonicalize(path) {
             Ok(p) => p,
-            Err(_) => {
-                // 文件不存在（download 目标）。检查父目录是否允许。
-                let parent = path.parent().ok_or_else(|| {
-                    TermError::LocalPathNotAllowed(format!(
-                        "path has no parent: {}",
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 若是悬空 symlink（symlink_metadata 存在但 canonicalize NotFound），拒绝
+                if std::fs::symlink_metadata(path).is_ok() {
+                    return Err(TermError::LocalPathNotAllowed(format!(
+                        "dangling symlink rejected: {}",
                         path.display()
-                    ))
-                })?;
-                let parent_canonical = std::fs::canonicalize(parent).map_err(|e| {
-                    TermError::LocalPathNotAllowed(format!(
-                        "canonicalize parent '{}' failed: {e}",
-                        parent.display()
-                    ))
-                })?;
-                // 父目录允许 → 文件将在允许根下被创建，视为 OK
-                return self.check_canonical_under_any(&parent_canonical, &self.allowed_local_paths, path);
+                    )));
+                }
+                let mut cur = path;
+                let mut depth = 0usize;
+                let ancestor_canonical = loop {
+                    if depth > 64 {
+                        return Err(TermError::LocalPathNotAllowed(format!(
+                            "local path too deep: {}",
+                            path.display()
+                        )));
+                    }
+                    depth += 1;
+                    // 若剩余片段含 `..`，不能跳过检查（防止 a/b/../../outside 绕过）
+                    if matches!(
+                        cur.file_name().and_then(|n| n.to_str()),
+                        Some("..")
+                    ) {
+                        return Err(TermError::LocalPathNotAllowed(format!(
+                            "parent traversal in non-existent path rejected: {}",
+                            path.display()
+                        )));
+                    }
+                    let Some(parent) = cur.parent() else {
+                        return Err(TermError::LocalPathNotAllowed(format!(
+                            "path has no existing ancestor: {}",
+                            path.display()
+                        )));
+                    };
+                    let probe = if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        parent
+                    };
+                    match std::fs::canonicalize(probe) {
+                        Ok(p) => break p,
+                        Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {
+                            if parent.as_os_str().is_empty() {
+                                return Err(TermError::LocalPathNotAllowed(format!(
+                                    "canonicalize current dir failed: {pe}"
+                                )));
+                            }
+                            cur = parent;
+                        }
+                        Err(pe) => {
+                            return Err(TermError::LocalPathNotAllowed(format!(
+                                "canonicalize ancestor '{}' failed: {pe}",
+                                probe.display()
+                            )));
+                        }
+                    }
+                };
+                return self.check_canonical_under_any(
+                    &ancestor_canonical,
+                    &self.allowed_local_paths,
+                    path,
+                );
+            }
+            Err(e) => {
+                return Err(TermError::LocalPathNotAllowed(format!(
+                    "canonicalize '{}' failed: {e}",
+                    path.display()
+                )));
             }
         };
 
@@ -222,32 +277,15 @@ impl PathPolicy {
 
     // ── 远端路径检查 ──────────────────────────────────────────────
 
-    /// 按操作检查远端路径访问（核心入口，scope 与操作分离）。
-    ///
-    /// 流水线：
-    /// 1. 拒绝含 null 字节的路径。
-    /// 2. `~` / `~/...` 按远端 home（`sftp.home()`）展开（路径或允许根含 `~` 时）。
-    /// 3. 远端 `realpath` 规范化（防 `..` / symlink 逃逸）；`Create` 目标不存在时
-    ///    校验其父目录（需已存在且被允许）。
-    /// 4. Effective scope：`host_roots`（hosts.toml per-host，有则优先）或全局
-    ///    （`TERMBRIDGE_ALLOWED_REMOTE_PATHS` / 默认 `["/"]`），前缀匹配。
-    /// 5. Hard safety（无条件）：`~/.ssh/authorized_keys`（含 `authorized_keys2`）
-    ///    与 `/proc` `/sys` 的写/建/删 → 硬拒（authorized_keys 只能经
-    ///    `bootstrap_host` 部署）。
-    ///
-    /// Create fallback 的硬安全缺口（P1-2）：目标不存在时只有父目录被 realpath，
-    /// `hard_safety_deny` 的 `/.ssh/authorized_keys` 后缀匹配对父目录
-    /// `~/.ssh` 永远不命中——新建 `~/.ssh/authorized_keys` 会绕过不变量。
-    /// 因此 fallback 在父目录 scope 检查通过后，还要对**目标字面路径**
-    /// （`normalize_remote_path_lexical` 规范化，防 `//` / `..` 变体）套硬安全规则：
-    /// 父目录管 scope，目标管硬安全。
+    /// 按操作检查远端路径访问（核心入口，scope 与操作分离），并返回解析后的
+    /// 远端规范绝对路径（调用方应把返回值传给 SFTP，避免未展开 `~` 原样下发，P0-8）。
     pub async fn check_remote_access(
         &self,
         path: &str,
         op: RemoteOperation,
         host_roots: Option<&[String]>,
         sftp: &dyn SftpCanonicalize,
-    ) -> Result<(), TermError> {
+    ) -> Result<String, TermError> {
         // 1. 拒绝 null 字节
         if path.as_bytes().contains(&0u8) {
             return Err(TermError::RemotePathNotAllowed(format!(
@@ -255,10 +293,10 @@ impl PathPolicy {
             )));
         }
 
-        // 2. `~` 展开（按需调 home，避免无 `~` 时多一次远端往返）
-        let needs_home = path.contains('~')
-            || host_roots.is_some_and(|r| r.iter().any(|root| root.contains('~')))
-            || self.allowed_remote_paths.iter().any(|root| root.contains('~'));
+        // 2. `~` 展开（仅在路径/允许根以 `~` 或 `~/` 开头时才请求 home，避免误伤 `file.txt~`）
+        let needs_home = has_leading_tilde(path)
+            || host_roots.is_some_and(|r| r.iter().any(|root| has_leading_tilde(root)))
+            || self.allowed_remote_paths.iter().any(|root| has_leading_tilde(root));
         let home = if needs_home {
             match sftp.home().await {
                 Some(h) => Some(h),
@@ -274,44 +312,94 @@ impl PathPolicy {
         };
         let expanded = expand_tilde(path, home.as_deref());
 
-        // 3. realpath 规范化（Create：目标不存在 → 校验父目录 + 目标自身硬安全）
+        // 3. realpath 规范化（Create：目标不存在 → 向上回溯到最近已存在父目录 + 拼接规范目标）
         let canonical = match sftp.canonicalize(&expanded).await {
             Ok(c) => c,
             Err(TermError::SftpNoSuchFile(_)) if op == RemoteOperation::Create => {
-                let parent = parent_remote_path(&expanded).ok_or_else(|| {
-                    TermError::RemotePathNotAllowed(format!(
+                // 先词法规范化，解析 `..` 后再逐级找最近已存在祖先目录
+                let lexical = normalize_remote_path_lexical(&expanded);
+                let trimmed = lexical.trim_end_matches('/');
+                if trimmed.is_empty() || trimmed == "/" {
+                    return Err(TermError::RemotePathNotAllowed(format!(
                         "cannot create: '{path}' has no parent directory"
-                    ))
-                })?;
-                let parent_canonical = sftp.canonicalize(&parent).await?;
-                // 父目录管 scope（含父目录自身的硬安全，如 /proc 下建新文件）
+                    )));
+                }
+                let mut missing_segments: Vec<String> = Vec::new();
+                let mut cur = trimmed.to_string();
+                let ancestor_canonical = loop {
+                    if missing_segments.len() > 64 {
+                        return Err(TermError::RemotePathNotAllowed(format!(
+                            "cannot create: '{path}' exceeds max depth"
+                        )));
+                    }
+                    let (parent, leaf) = match cur.rfind('/') {
+                        Some(0) => ("/".to_string(), cur[1..].to_string()),
+                        Some(idx) => (cur[..idx].to_string(), cur[idx + 1..].to_string()),
+                        None => {
+                            // 单段相对文件名（如 "out.txt"）→ 先尝试把当前目录 "." canonicalize
+                            if !cur.is_empty() && cur != "." && cur != ".." {
+                                missing_segments.push(cur.clone());
+                                break match sftp.canonicalize(".").await {
+                                    Ok(c) => c,
+                                    Err(_) => {
+                                        return Err(TermError::RemotePathNotAllowed(format!(
+                                            "cannot create: '{path}' has no parent directory"
+                                        )));
+                                    }
+                                };
+                            }
+                            return Err(TermError::RemotePathNotAllowed(format!(
+                                "cannot create: '{path}' has no parent directory"
+                            )));
+                        }
+                    };
+                    if leaf == ".." {
+                        return Err(TermError::RemotePathNotAllowed(format!(
+                            "cannot create: parent traversal in '{path}'"
+                        )));
+                    }
+                    missing_segments.push(leaf);
+                    match sftp.canonicalize(&parent).await {
+                        Ok(c) => break c,
+                        Err(TermError::SftpNoSuchFile(_)) if parent != "/" => {
+                            cur = parent;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                missing_segments.reverse();
+                // 基于已解析（解符号链接后）的祖先目录拼出真实目标路径，
+                // 堵住 `/tmp/link_to_ssh/authorized_keys` 符号链接父目录绕过（H-3）。
+                let mut target = ancestor_canonical.trim_end_matches('/').to_string();
+                for seg in &missing_segments {
+                    target.push('/');
+                    target.push_str(seg);
+                }
+                if target.is_empty() {
+                    target.push('/');
+                }
+                // 祖先目录管 scope（含祖先自身硬安全），规范化目标管目标硬安全
                 self.check_scope_and_safety(
-                    &parent_canonical,
+                    &ancestor_canonical,
                     path,
                     op,
                     host_roots,
                     home.as_deref(),
                 )?;
-                // 目标管硬安全（P1-2）：目标不存在无法 realpath，后缀匹配对父目录
-                // （`~/.ssh`）永远不命中，必须对目标字面路径再套一次硬安全规则，
-                // 否则新建 `~/.ssh/authorized_keys` 可绕过
-                // "公钥部署只能走 bootstrap_host" 不变量。
-                // 词法规范化先于匹配：堵住 `//` / `.` / `..` 变体
-                // （`~/.ssh//authorized_keys`、`~/.ssh/../.ssh/authorized_keys`）。
-                let target = normalize_remote_path_lexical(&expanded);
                 if let Some(reason) = hard_safety_deny(&target, op) {
                     return Err(TermError::RemotePathNotAllowed(format!(
                         "{reason}（path: '{path}' → '{target}', op: {}）",
                         op.as_str()
                     )));
                 }
-                return Ok(());
+                return Ok(target);
             }
             Err(e) => return Err(e),
         };
 
         // 4 + 5. scope 检查 + 硬安全规则
-        self.check_scope_and_safety(&canonical, path, op, host_roots, home.as_deref())
+        self.check_scope_and_safety(&canonical, path, op, host_roots, home.as_deref())?;
+        Ok(canonical)
     }
 
     /// scope（允许根前缀匹配）→ hard safety（无条件拒绝）两段判定。
@@ -359,7 +447,9 @@ impl PathPolicy {
         path: &str,
         sftp: &dyn SftpCanonicalize,
     ) -> Result<(), TermError> {
-        self.check_remote_access(path, RemoteOperation::Read, None, sftp).await
+        self.check_remote_access(path, RemoteOperation::Read, None, sftp)
+            .await
+            .map(|_| ())
     }
 
     /// 兼容入口：创建操作 + 全局 scope（mkdir / 上传目标可能不存在）。
@@ -368,19 +458,39 @@ impl PathPolicy {
         path: &str,
         sftp: &dyn SftpCanonicalize,
     ) -> Result<(), TermError> {
-        self.check_remote_access(path, RemoteOperation::Create, None, sftp).await
+        self.check_remote_access(path, RemoteOperation::Create, None, sftp)
+            .await
+            .map(|_| ())
     }
 
     /// 已规范化本地路径的前缀检查（提取为独立方法便于测试）。
+    ///
+    /// Windows 兼容：
+    /// - 启动时不存在的 allowed root 没带 `\\?\` 前缀，而 `canonicalize` 返回 `\\?\C:\...`
+    ///   （或 `\\?\UNC\...`），须统一剥离 verbatim 前缀（并尝试惰性 canonicalize）
+    /// - NTFS 路径大小写不敏感，Windows 下按小写比较
     fn check_canonical_under_any(
         &self,
         canonical: &Path,
         allowed: &[PathBuf],
         original: &Path,
     ) -> Result<(), TermError> {
+        #[cfg(windows)]
+        let norm_canon = normalize_win_path_for_cmp(canonical);
         for root in allowed {
-            if canonical.starts_with(root) {
-                return Ok(());
+            #[cfg(windows)]
+            {
+                let effective_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                let norm_root = normalize_win_path_for_cmp(&effective_root);
+                if Path::new(&norm_canon).starts_with(Path::new(&norm_root)) {
+                    return Ok(());
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if canonical.starts_with(root) {
+                    return Ok(());
+                }
             }
         }
         Err(TermError::LocalPathNotAllowed(format!(
@@ -392,25 +502,46 @@ impl PathPolicy {
     }
 }
 
+/// Windows 路径比较归一化：剥离 `\\?\UNC\` / `\\?\` 前缀并转小写（NTFS 大小写不敏感）。
+#[cfg(windows)]
+fn normalize_win_path_for_cmp(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let stripped = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    };
+    stripped.to_lowercase()
+}
+
 // ── 辅助函数 ──────────────────────────────────────────────────────
 
 /// 路径是否含 null 字节。
 ///
 /// Unix：检查 OsStr 原始 bytes 是否含 `\0`。
-/// Windows：OsStr 不能直接拿 bytes；null 字节在 `Path::new` 时已被处理，
-/// 用 `to_string_lossy` 检查是否含替换字符 U+FFFD（null 会被替换为它）作为兜底。
+/// Windows：按 UTF-16 code units 检查是否存在 `0u16`（此前误查 U+FFFD 会漏检 `\0`）。
 fn contains_null(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
         path.as_os_str().as_bytes().contains(&0u8)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Windows：Path 构造时已拒绝 null 字节；to_string_lossy 把无效 unicode 替换为 U+FFFD。
-        // 检查 U+FFFD 作为兜底（覆盖 null 等异常字节路径）。
-        path.to_string_lossy().contains('\u{fffd}')
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().any(|u| u == 0)
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.to_string_lossy().contains('\0')
+    }
+}
+
+/// 路径是否以 POSIX 家目录前缀 `~` 或 `~/` 开头（避免把 `file.txt~` 当作家目录路径）。
+fn has_leading_tilde(path: &str) -> bool {
+    path == "~" || path.starts_with("~/")
 }
 
 /// 远端规范化路径是否在 `root` 之下（前缀匹配，路径感知）。
@@ -462,26 +593,26 @@ fn expand_tilde(path: &str, home: Option<&str>) -> String {
 ///   认证控制面文件，公钥部署唯一受控通道是 `bootstrap_host`
 ///   （SFTP 写会改变 SSH 登录权限，与受控流程冲突）
 /// - `/proc` / `/sys`：内核接口，禁止写 / 建 / 删
-fn hard_safety_deny(canonical: &str, op: RemoteOperation) -> Option<String> {
+/// 对模块外暴露的硬安全校验（供 `upload_dir` / `sftp_remove_recursive` 校验子项）。
+pub(crate) fn hard_safety_deny(canonical: &str, op: RemoteOperation) -> Option<String> {
     use RemoteOperation::{Chmod, Create, Delete, Read, Write};
+    let c = canonical.trim_end_matches('/');
     match op {
         Read => None,
         Write | Create | Delete | Chmod => {
-            // 1. authorized_keys / authorized_keys2（end-suffix 匹配：无论 home
-            //    是否能解析都覆盖；Create fallback 需调用方先对目标字面路径做
-            //    词法规范化，见 check_remote_access）
-            if canonical.ends_with("/.ssh/authorized_keys")
-                || canonical.ends_with("/.ssh/authorized_keys2")
+            // 1. authorized_keys / authorized_keys2（去尾斜杠后再后缀匹配，堵住 `authorized_keys/`）
+            if c.ends_with("/.ssh/authorized_keys")
+                || c.ends_with("/.ssh/authorized_keys2")
             {
                 return Some(
                     "~/.ssh/authorized_keys 是认证控制面文件，SFTP 写/删被禁止（公钥部署只能走 bootstrap_host）".to_string(),
                 );
             }
             // 2. /proc /sys 内核接口读写
-            if canonical == "/proc"
-                || canonical.starts_with("/proc/")
-                || canonical == "/sys"
-                || canonical.starts_with("/sys/")
+            if c == "/proc"
+                || c.starts_with("/proc/")
+                || c == "/sys"
+                || c.starts_with("/sys/")
             {
                 return Some(format!(
                     "/proc 与 /sys 为内核接口，禁止 {} 操作",
@@ -561,6 +692,7 @@ pub(crate) fn normalize_remote_path_lexical(path: &str) -> String {
 /// - `/` → `None`（根无父目录）
 /// - `relative` → `None`（无斜杠，无父目录）
 /// - `/home/user/` → `Some("/home/user")`（先去尾斜杠再取父）
+#[cfg(test)]
 fn parent_remote_path(path: &str) -> Option<String> {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -1241,5 +1373,22 @@ mod tests {
         // `/etc/`（目录语义）规范化后仍匹配 `/etc/` 前缀
         assert_eq!(normalize_remote_path_lexical("/etc/"), "/etc/");
         assert_eq!(normalize_remote_path_lexical("//etc//"), "/etc/");
+    }
+
+    #[test]
+    fn trailing_tilde_filename_is_not_treated_as_home_prefix() {
+        assert!(!has_leading_tilde("file.txt~"));
+        assert!(!has_leading_tilde("/tmp/backup~"));
+        assert!(has_leading_tilde("~"));
+        assert!(has_leading_tilde("~/foo"));
+    }
+
+    #[test]
+    fn hard_safety_deny_catches_authorized_keys_with_trailing_slash() {
+        let reason = hard_safety_deny(
+            "/home/u/.ssh/authorized_keys/",
+            RemoteOperation::Write,
+        );
+        assert!(reason.is_some());
     }
 }

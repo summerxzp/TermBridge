@@ -80,17 +80,31 @@ fn load_from(path: &Path) -> UsernameMemory {
     }
 }
 
-/// 原子写记忆到指定路径（tmp + rename，供单测）。
+/// 原子写记忆到指定路径（进程内互斥 + 唯一临时文件 + rename，避免并发冲突与 Windows 共享违例）。
 fn save_to(path: &Path, memory: &UsernameMemory) -> std::io::Result<()> {
+    static SAVE_LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = SAVE_LOCK.get_or_init(|| parking_lot::Mutex::new(())).lock();
+
     let json = serde_json::to_vec(memory)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    // 原子写：先写 tmp 再 rename，避免并发 / 中断留下半截文件
-    let tmp = path.with_extension("json.tmp");
+    let suffix: u32 = rand::random();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("username-memory.json");
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}-{suffix:08x}.tmp",
+        std::process::id()
+    ));
     fs::write(&tmp, &json)?;
-    fs::rename(&tmp, path)
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ name: Release
 #   macos-arm64     (macos-latest,    Apple Silicon 原生，deployment target 11.0)
 #
 # agentd (Linux x86_64 远端 daemon) 单独构建一次，嵌入所有主控包的
-# resources/agentd/linux-x86_64/，由 bootstrap_host 自动部署到远端，
+# resources/agentd/linux-x86_64/，由 open_session(persistent=true) 自动部署到远端，
 # 用户无需单独下载（参考 docs/internal/打包建议.md §推荐模型）
 #
 # 打包格式：Windows .zip，其他 .tar.gz；每个 archive 配 .sha256
@@ -26,6 +26,39 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # 前置版本一致性门禁：推送 tag 后先校验 Cargo.toml 与 SKILL.md，不一致立即失败，
+  # 避免跑完 4 路跨平台编译并发布不一致的 GitHub Release 后才在 npm-packages 报错。
+  check-version:
+    name: Verify version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Verify tag matches Cargo.toml and SKILL.md
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_VERSION=$(awk '/^\[workspace\.package\]/{in_pkg=1; next} /^\[/{in_pkg=0} in_pkg && $1 == "version" {gsub(/[",]/, "", $3); print $3; exit}' Cargo.toml)
+          if [ -z "$CARGO_VERSION" ]; then
+            echo "::error::未能从 Cargo.toml [workspace.package] 解析 version"
+            exit 1
+          fi
+          if [ "$VERSION" != "$CARGO_VERSION" ]; then
+            echo "::error::版本不一致：tag ${GITHUB_REF_NAME} → ${VERSION}，但 Cargo.toml [workspace.package].version = ${CARGO_VERSION}。请对齐版本后重新打 tag。"
+            exit 1
+          fi
+          SKILL_VERSION=$(awk '/^metadata:/{in_meta=1; next} /^[^ ]/{in_meta=0} in_meta && $1 == "version:" {gsub(/"/, "", $2); print $2; exit}' skills/termbridge/SKILL.md)
+          if [ -z "$SKILL_VERSION" ]; then
+            echo "::error::未能从 skills/termbridge/SKILL.md 解析 metadata.version"
+            exit 1
+          fi
+          if [ "$VERSION" != "$SKILL_VERSION" ]; then
+            echo "::error::版本不一致：tag ${GITHUB_REF_NAME} → ${VERSION}，但 skills/termbridge/SKILL.md metadata.version = ${SKILL_VERSION}。请对齐版本后重新打 tag。"
+            exit 1
+          fi
+          echo "版本一致：tag=${GITHUB_REF_NAME}, Cargo.toml=${CARGO_VERSION}, SKILL.md=${SKILL_VERSION}"
+
   # agentd 是 Linux-only 远端 daemon（依赖 nix crate），只能在 Linux runner 上构建
   # 构建一次后作为 artifact 分发给 3 个主控 build job 嵌入
   # ADR-0020：agentd 用 musl 静态——部署目标是任意发行版的远端服务器，
@@ -33,6 +66,7 @@ jobs:
   build-agentd:
     name: Build agentd (Linux x86_64 musl)
     runs-on: ubuntu-latest
+    needs: check-version
     steps:
       - uses: actions/checkout@v5
 
@@ -162,14 +196,12 @@ jobs:
             $exe = "target/${{ matrix.target }}/release/$b.exe"
             $bytes = [System.IO.File]::ReadAllBytes($exe)
             $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
-            foreach ($dll in @("VCRUNTIME140", "ucrtbase")) {
-              if ($ascii.Contains("$dll.dll")) {
-                Write-Host "::error::$b 导入表仍含 $dll.dll（crt-static 未生效）"
-                exit 1
-              }
+            if ($ascii -imatch '(vcruntime140|ucrtbase|api-ms-win-crt-[^\x00]*)\.dll') {
+              Write-Host "::error::$b 导入表仍含动态 CRT 依赖 $($Matches[0])（crt-static 未生效）"
+              exit 1
             }
           }
-          Write-Host "-- 静态 CRT 验证通过（无 VCRUNTIME140/ucrtbase 导入）"
+          Write-Host "-- 静态 CRT 验证通过（无 VCRUNTIME140/ucrtbase/api-ms-win-crt 动态依赖）"
 
       - name: Stage artifacts (Windows)
         if: runner.os == 'Windows'
@@ -184,7 +216,7 @@ jobs:
           Copy-Item "packaging/mcp-config.json" "$dir/"
           Copy-Item "skills/termbridge/SKILL.md" "$dir/"
           Copy-Item "packaging/README.txt" "$dir/"
-          # 嵌入 agentd（Linux 远端 runtime 组件，由 bootstrap_host 自动部署）
+          # 嵌入 agentd（Linux 远端 runtime 组件，由 open_session(persistent=true) 自动部署）
           New-Item -ItemType Directory -Path "$dir/resources/agentd/linux-x86_64" -Force | Out-Null
           Copy-Item "agentd-artifact/termbridge-agentd" "$dir/resources/agentd/linux-x86_64/"
           # 扁平归档：Windows zip 与 Unix tar 层级一致，解压即得全部文件
@@ -205,7 +237,7 @@ jobs:
           cp "packaging/mcp-config.json" "$dir/"
           cp "skills/termbridge/SKILL.md" "$dir/"
           cp "packaging/README.txt" "$dir/"
-          # 嵌入 agentd（Linux 远端 runtime 组件，由 bootstrap_host 自动部署）
+          # 嵌入 agentd（Linux 远端 runtime 组件，由 open_session(persistent=true) 自动部署）
           mkdir -p "$dir/resources/agentd/linux-x86_64"
           cp "agentd-artifact/termbridge-agentd" "$dir/resources/agentd/linux-x86_64/"
           # 扁平归档（-C "$dir" .）：与 Windows zip 解压层级一致，解压即得全部文件
@@ -261,26 +293,8 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
 
-      - name: Verify version consistency (tag vs Cargo.toml)
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          # 版本一致性门禁：npm 包版本（取自 tag）必须与二进制自报版本
-          # （Cargo.toml [workspace.package].version）一致，防止 tag 与 Cargo 版本
-          # 分叉后把错位版本发布到 npm（更新检查 / 日志自报版本都会错位）
-          CARGO_VERSION=$(awk '/^\[workspace\.package\]/{in_pkg=1; next} /^\[/{in_pkg=0} in_pkg && $1 == "version" {gsub(/[",]/, "", $3); print $3; exit}' Cargo.toml)
-          if [ -z "$CARGO_VERSION" ]; then
-            echo "::error::未能从 Cargo.toml [workspace.package] 解析 version"
-            exit 1
-          fi
-          if [ "$VERSION" != "$CARGO_VERSION" ]; then
-            echo "::error::版本不一致：tag ${GITHUB_REF_NAME} → npm 版本 ${VERSION}，但 Cargo.toml [workspace.package].version = ${CARGO_VERSION}。请对齐版本后重新打 tag。"
-            exit 1
-          fi
-          echo "版本一致：${VERSION}"
-
-      - uses: actions/download-artifact@v5
+      - name: Download release artifacts
+        uses: actions/download-artifact@v5
         with:
           path: artifacts
 

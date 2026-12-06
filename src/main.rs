@@ -79,12 +79,13 @@ async fn main() -> anyhow::Result<()> {
     let control_handler: Arc<dyn termbridge::transport::control::ControlHandler> =
         Arc::clone(&session_manager) as Arc<dyn termbridge::transport::control::ControlHandler>;
 
+    let session_manager_for_shutdown = Arc::clone(&session_manager);
     let server = TermBridgeServer::new(host_manager, session_manager, bootstrap_host);
 
     // ADR-0018：启动 Local Control IPC（Human Control Plane）
     // MCP stdio = Agent 数据面；Control IPC = 人类授权/管理面
     // Agent 不可调用 set_approval_mode，仅 CLI/GUI 通过本地 IPC 操作
-    let _control_server = match termbridge::transport::control::ControlServer::start(control_handler).await {
+    let control_server = match termbridge::transport::control::ControlServer::start(control_handler).await {
         Ok(s) => {
             let info = s.instance_info();
             tracing::info!(
@@ -103,8 +104,45 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    server.serve_stdio().await?;
+    // 同时监听 MCP stdio 与终止信号（Unix SIGTERM/SIGINT，Windows Ctrl+C），
+    // 确保退出时能正常 detach/close 活跃会话并经 Drop 清理 discovery JSON 与 .sock 文件（L2）。
+    let serve_result = run_until_shutdown(server.serve_stdio()).await;
+    session_manager_for_shutdown.shutdown().await;
+    drop(control_server);
 
     tracing::info!("termbridge: server stopped");
-    Ok(())
+    serve_result
+}
+
+async fn run_until_shutdown<F>(serve_fut: F) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+        tokio::select! {
+            res = serve_fut => res,
+            _ = sigterm.recv() => {
+                tracing::info!("received SIGTERM, shutting down gracefully");
+                Ok(())
+            }
+            _ = sigint.recv() => {
+                tracing::info!("received SIGINT, shutting down gracefully");
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            res = serve_fut => res,
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("received Ctrl+C, shutting down gracefully");
+                Ok(())
+            }
+        }
+    }
 }

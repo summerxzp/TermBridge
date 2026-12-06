@@ -9,6 +9,8 @@
 // 避免依赖额外 windows feature。
 
 use super::PromptOutcome;
+use std::process::{Command, Stdio};
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_SUCCESS, FALSE};
 // ERROR_CANCELLED 是常量不是类型，经命名空间别名引入避免 non_snake_case 告警
@@ -21,15 +23,25 @@ use windows::Win32::Security::Credentials::{
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 pub fn prompt_password(host: &str, user: &str, reason: &str) -> PromptOutcome {
+    // 1. 显式 TERMBRIDGE_ASKPASS：与 Unix 行为一致，优先于系统弹窗（失败不级联）
+    if let Some(program) = std::env::var("TERMBRIDGE_ASKPASS")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        let prompt = format!("Password for {user}@{host} ({reason}): ");
+        return run_windows_askpass(&program, &prompt);
+    }
+
     unsafe {
         // CREDUI 用户名/密码缓冲（WCHAR 计数）。CredUI wrapper 用切片 len 作 max chars。
         const USER_BUF_LEN: usize = 256;
         const PASSWORD_BUF_LEN: usize = 512;
 
         let mut user_buf = [0u16; USER_BUF_LEN];
-        // 预填用户名（pszUserName 是 in/out 缓冲），对话框显示当前 user
+        // 预填用户名（pszUserName 是 in/out 缓冲），保留末尾 NUL 终止符防止越界读
         let user_wide = to_wide(user);
-        let copy = user_wide.len().min(user_buf.len());
+        let copy = user_wide.len().min(USER_BUF_LEN - 1);
         user_buf[..copy].copy_from_slice(&user_wide[..copy]);
 
         let mut password_buf = [0u16; PASSWORD_BUF_LEN];
@@ -78,9 +90,13 @@ pub fn prompt_password(host: &str, user: &str, reason: &str) -> PromptOutcome {
                 let password = from_wide_buf(&password_buf);
                 secure_zero(&mut user_buf);
                 secure_zero(&mut password_buf);
-                PromptOutcome::Password {
-                    user: Some(user_out),
-                    password,
+                if password.is_empty() {
+                    PromptOutcome::Cancelled
+                } else {
+                    PromptOutcome::Password {
+                        user: (!user_out.is_empty()).then_some(user_out),
+                        password,
+                    }
                 }
             }
             win::ERROR_CANCELLED => {
@@ -104,6 +120,49 @@ askpass-compatible program.",
                 }
             }
         }
+    }
+}
+
+fn run_windows_askpass(program: &str, prompt: &str) -> PromptOutcome {
+    let output = Command::new(program)
+        .arg(prompt)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let password = stdout.trim_end_matches(['\r', '\n']);
+            if out.status.success() {
+                if password.is_empty() {
+                    PromptOutcome::Cancelled
+                } else {
+                    PromptOutcome::Password {
+                        user: None,
+                        password: password.to_string(),
+                    }
+                }
+            } else if stderr.trim().is_empty() {
+                PromptOutcome::Cancelled
+            } else {
+                let first_line: String = stderr
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect();
+                PromptOutcome::Failed {
+                    message: format!("TERMBRIDGE_ASKPASS program '{program}' failed: {first_line}"),
+                }
+            }
+        }
+        Err(e) => PromptOutcome::Failed {
+            message: format!("TERMBRIDGE_ASKPASS program '{program}' cannot be executed: {e}"),
+        },
     }
 }
 

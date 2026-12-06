@@ -142,6 +142,8 @@ pub struct SessionManager {
     credential_provider: Arc<dyn CredentialProvider>,
     /// idleReaper task 句柄。Drop 时 abort 防泄漏。
     idle_reaper_task: Mutex<Option<JoinHandle<()>>>,
+    /// 正在重连中的 session_id 集合，防止对同一 Lost session 并发 reconnect 泄漏连接。
+    reconnecting: Mutex<std::collections::HashSet<String>>,
 }
 
 impl SessionManager {
@@ -225,6 +227,7 @@ impl SessionManager {
             host_policy,
             credential_provider,
             idle_reaper_task: Mutex::new(Some(idle_reaper_task)),
+            reconnecting: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -313,23 +316,22 @@ impl SessionManager {
                 host: host.clone(),
                 pty_size,
                 persistent,
-                name,
+                name: name.clone(),
                 password: password_secret,
             })
             .await?;
 
-        // password 路径认证成功：记住该 host 的用户名（host.user 已是有效用户名
-        // ——对话框确认值或 config User；最新优先，下次连接作为默认）。
-        // Key / Auto 路径不经过这里（无新信息）。记忆失败仅 warn，不影响开session。
-        if auth_mode == AuthMode::Password {
+        // password 路径认证成功：记住该 host 的用户名（仅当不是显式 user@host 别名）
+        if auth_mode == AuthMode::Password && !host_alias.contains('@') {
             username_store::remember(&host.hostname, &host.user);
         }
 
-        // 6. 创建 Session（内部 spawn PTY read task）
+        // 6. 创建 Session（保留人类可读 name，内部 spawn PTY read task）
         let id = self.next_session_id();
-        let session = Arc::new(Session::new(
+        let session = Arc::new(Session::with_name(
             id.clone(),
             host.name.clone(),
+            name,
             pty_size,
             handle,
         ));
@@ -574,18 +576,13 @@ impl SessionManager {
             remote: remote.clone(),
         })?;
 
+        // 1. 先校验 session 存在性，再校验本地路径（不需网络往返，避免提前开 SFTP channel 泄漏）
         let session = self.get_session(session_id)?;
+        self.path_policy.check_local(local.as_path())?;
 
-        // 1. 下转 handle 到 SshTerminalHandle（FakeHandle 等非 SSH handle 不支持 SFTP）
-        let handle = session.handle();
-        let ssh_handle = handle
-            .as_any()
-            .downcast_ref::<SshTerminalHandle>()
-            .ok_or_else(|| {
-                TermError::InvalidArgument(format!(
-                    "session '{session_id}' does not support SFTP (non-SSH handle)"
-                ))
-            })?;
+        // 2. 开 SFTP channel（支持 standard 和 persistent 会话）
+        let sftp = self.open_sftp_for_session(session_id).await?;
+        session.touch_last_activity();
 
         tracing::info!(
             session = %session_id,
@@ -595,27 +592,33 @@ impl SessionManager {
             "sftp_transfer: starting"
         );
 
-        // 2. 开 SFTP channel（复用 SSH session，新 channel 独立于 PTY）
-        let sftp = ssh_handle.open_sftp_provider().await?;
+        // 3 + 4. 远端路径策略校验（返回展开/规范后的绝对路径，P0-8）→ 规范路径二次 Policy 复核 → 传输
+        let result = async {
+            let roots = self.remote_roots_for(session_id);
+            let op = match direction {
+                TransferDirection::Upload => RemoteOperation::Create,
+                TransferDirection::Download => RemoteOperation::Read,
+            };
+            let resolved_remote = self
+                .path_policy
+                .check_remote_access(&remote, op, roots.as_deref(), &sftp)
+                .await?;
+            // 对规范化后的远端路径再跑一次 Policy（堵住符号链接/相对路径绕过 Confirm）
+            self.check_policy(&Action::SftpTransfer {
+                direction,
+                local: local.to_string_lossy().into_owned(),
+                remote: resolved_remote.clone(),
+            })?;
+            match direction {
+                TransferDirection::Upload => sftp.upload(local.as_path(), &resolved_remote).await,
+                TransferDirection::Download => {
+                    sftp.download(&resolved_remote, local.as_path()).await
+                }
+            }
+        }
+        .await;
 
-        // 3. 路径策略检查（操作分级：上传=Create / 下载=Read；hosts.toml 主机级 scope）
-        self.path_policy.check_local(local.as_path())?;
-        let roots = self.remote_roots_for(session_id);
-        let op = match direction {
-            TransferDirection::Upload => RemoteOperation::Create,
-            TransferDirection::Download => RemoteOperation::Read,
-        };
-        self.path_policy
-            .check_remote_access(&remote, op, roots.as_deref(), &sftp)
-            .await?;
-
-        // 4. 执行传输
-        let result = match direction {
-            TransferDirection::Upload => sftp.upload(local.as_path(), &remote).await,
-            TransferDirection::Download => sftp.download(&remote, local.as_path()).await,
-        };
-
-        // 5. 显式关闭 SFTP channel（best-effort，失败不影响传输结果）
+        // 5. 显式关闭 SFTP channel（无论策略或传输是否失败，绝不泄漏）
         let _ = sftp.close().await;
 
         result
@@ -636,6 +639,9 @@ impl SessionManager {
         mode: u32,
     ) -> Result<(), TermError> {
         let sftp = self.open_sftp_for_session(session_id).await?;
+        if let Ok(sess) = self.get_session(session_id) {
+            sess.touch_last_activity();
+        }
         tracing::info!(
             session = %session_id,
             remote = %remote,
@@ -643,13 +649,14 @@ impl SessionManager {
             "sftp_mkdir: starting"
         );
 
-        // 路径策略校验：mkdir 目标可能不存在，用 Create 语义（realpath 失败则查父目录）
+        // 路径策略校验：mkdir 目标可能不存在，用 Create 语义（返回规范远端路径）
         let result = async {
             let roots = self.remote_roots_for(session_id);
-            self.path_policy
+            let resolved_remote = self
+                .path_policy
                 .check_remote_access(&remote, RemoteOperation::Create, roots.as_deref(), &sftp)
                 .await?;
-            sftp.mkdir(&remote, mode).await
+            sftp.mkdir(&resolved_remote, mode).await
         }
         .await;
 
@@ -666,6 +673,9 @@ impl SessionManager {
         remote: String,
     ) -> Result<Vec<crate::infrastructure::sftp::RemoteEntry>, TermError> {
         let sftp = self.open_sftp_for_session(session_id).await?;
+        if let Ok(sess) = self.get_session(session_id) {
+            sess.touch_last_activity();
+        }
         tracing::info!(
             session = %session_id,
             remote = %remote,
@@ -674,10 +684,11 @@ impl SessionManager {
 
         let result = async {
             let roots = self.remote_roots_for(session_id);
-            self.path_policy
+            let resolved_remote = self
+                .path_policy
                 .check_remote_access(&remote, RemoteOperation::Read, roots.as_deref(), &sftp)
                 .await?;
-            sftp.list_dir(&remote).await
+            sftp.list_dir(&resolved_remote).await
         }
         .await;
 
@@ -705,6 +716,9 @@ impl SessionManager {
         })?;
 
         let sftp = self.open_sftp_for_session(session_id).await?;
+        if let Ok(sess) = self.get_session(session_id) {
+            sess.touch_last_activity();
+        }
         tracing::info!(
             session = %session_id,
             remote = %remote,
@@ -714,13 +728,18 @@ impl SessionManager {
 
         let result = async {
             let roots = self.remote_roots_for(session_id);
-            self.path_policy
+            let resolved_remote = self
+                .path_policy
                 .check_remote_access(&remote, RemoteOperation::Delete, roots.as_deref(), &sftp)
                 .await?;
+            self.check_policy(&Action::SftpRemove {
+                remote: resolved_remote.clone(),
+                recursive,
+            })?;
             if recursive {
-                sftp_remove_recursive(&sftp, &remote, 0).await
+                sftp_remove_recursive(&sftp, &resolved_remote, 0).await
             } else {
-                sftp.remove(&remote).await
+                sftp.remove(&resolved_remote).await
             }
         }
         .await;
@@ -747,6 +766,9 @@ impl SessionManager {
         })?;
 
         let sftp = self.open_sftp_for_session(session_id).await?;
+        if let Ok(sess) = self.get_session(session_id) {
+            sess.touch_last_activity();
+        }
         tracing::info!(
             session = %session_id,
             remote = %remote,
@@ -756,10 +778,15 @@ impl SessionManager {
 
         let result = async {
             let roots = self.remote_roots_for(session_id);
-            self.path_policy
+            let resolved_remote = self
+                .path_policy
                 .check_remote_access(&remote, RemoteOperation::Chmod, roots.as_deref(), &sftp)
                 .await?;
-            sftp.chmod(&remote, mode).await
+            self.check_policy(&Action::SftpChmod {
+                remote: resolved_remote.clone(),
+                mode: format!("{mode:o}"),
+            })?;
+            sftp.chmod(&resolved_remote, mode).await
         }
         .await;
 
@@ -787,8 +814,11 @@ impl SessionManager {
             local: local_path.to_string_lossy().into_owned(),
             remote: remote_path.clone(),
         })?;
+        let session = self.get_session(session_id)?;
+        self.path_policy.check_local(local_path.as_path())?;
 
         let sftp = self.open_sftp_for_session(session_id).await?;
+        session.touch_last_activity();
         tracing::info!(
             session = %session_id,
             direction = direction.as_str(),
@@ -801,8 +831,8 @@ impl SessionManager {
             let roots = self.remote_roots_for(session_id);
             match direction {
                 TransferDirection::Upload => {
-                    self.path_policy.check_local(local_path.as_path())?;
-                    self.path_policy
+                    let resolved_remote = self
+                        .path_policy
                         .check_remote_access(
                             &remote_path,
                             RemoteOperation::Create,
@@ -810,10 +840,16 @@ impl SessionManager {
                             &sftp,
                         )
                         .await?;
-                    sftp.upload_dir(local_path.as_path(), &remote_path).await
+                    self.check_policy(&Action::SftpTransfer {
+                        direction,
+                        local: local_path.to_string_lossy().into_owned(),
+                        remote: resolved_remote.clone(),
+                    })?;
+                    sftp.upload_dir(local_path.as_path(), &resolved_remote).await
                 }
                 TransferDirection::Download => {
-                    self.path_policy
+                    let resolved_remote = self
+                        .path_policy
                         .check_remote_access(
                             &remote_path,
                             RemoteOperation::Read,
@@ -821,8 +857,7 @@ impl SessionManager {
                             &sftp,
                         )
                         .await?;
-                    self.path_policy.check_local(local_path.as_path())?;
-                    sftp.download_dir(&remote_path, local_path.as_path()).await
+                    sftp.download_dir(&resolved_remote, local_path.as_path()).await
                 }
             }
         }
@@ -834,38 +869,52 @@ impl SessionManager {
 
     // ── Phase 5-B：远端环境检测 ───────────────────────────────────
 
-    /// 检测远端环境（OS / shell / PATH / 已装工具，Phase 5-B）。
+    /// 检测远端环境（OS / shell / PATH / 已装工具，Phase 5-B；同时支持 standard 与 persistent 会话，O3）。
     ///
-    /// 通过 session 的 SSH 连接 exec 一条探测命令（不开 PTY，不污染 session 输出），
-    /// 解析输出提取结构化信息。
+    /// 使用 POSIX `sh -lc`（兼容 fish/csh/tcsh 登录 shell 并加载用户 PATH）+ 内建 `command -v`
+    /// （兼容 Debian 12+/RHEL 9/Alpine 等无 `which` 的精简发行版）。
     pub async fn detect_remote_env(&self, session_id: &str) -> Result<RemoteEnvInfo, TermError> {
         let session = self.get_session(session_id)?;
-        let handle = session.handle();
-        let ssh_handle = handle
-            .as_any()
-            .downcast_ref::<SshTerminalHandle>()
-            .ok_or_else(|| {
-                TermError::InvalidArgument(format!(
-                    "session '{session_id}' does not support exec (non-SSH handle)"
-                ))
-            })?;
+        session.touch_last_activity();
 
         tracing::info!(session = %session_id, "detect_remote_env: starting");
 
         let probe = concat!(
+            r#"sh -lc '"#,
             r#"echo "__ENV_START__"; "#,
-            r#"uname -a; "#,
+            r#"echo "OS=$(uname -a 2>/dev/null)"; "#,
             r#"echo "SHELL=$SHELL"; "#,
             r#"echo "PATH=$PATH"; "#,
             r#"for cmd in python python3 node npm rustc cargo go docker git; do "#,
-            r#"p=$(which $cmd 2>/dev/null); "#,
+            r#"p=$(command -v "$cmd" 2>/dev/null || true); "#,
             r#"if [ -n "$p" ]; then echo "TOOL:$cmd:$p"; "#,
             r#"else echo "TOOL:$cmd:"; fi; "#,
             r#"done; "#,
             r#"echo "__ENV_END__""#,
+            r#"'"#,
         );
 
-        let output = ssh_handle.exec(probe).await?;
+        let handle = session.handle();
+        let output = if let Some(ssh_handle) = handle.as_any().downcast_ref::<SshTerminalHandle>() {
+            ssh_handle.exec(probe).await?
+        } else if handle.as_any().downcast_ref::<PersistentTerminalHandle>().is_some() {
+            let persistent_provider = self
+                .provider
+                .as_any()
+                .downcast_ref::<PersistentProvider>()
+                .ok_or_else(|| {
+                    TermError::InvalidArgument(format!(
+                        "session '{session_id}' does not support exec (no SSH provider)"
+                    ))
+                })?;
+            let host = sshconfig::resolve(session.host()).await?;
+            persistent_provider.ssh().exec(&host, probe).await?
+        } else {
+            return Err(TermError::InvalidArgument(format!(
+                "session '{session_id}' does not support exec (non-SSH handle)"
+            )));
+        };
+
         let info = parse_remote_env(&output)?;
         tracing::info!(
             session = %session_id,
@@ -1074,7 +1123,20 @@ impl SessionManager {
         // 1. 取出旧 session
         let old_session = self.get_session(session_id)?;
 
-        // 2. 检查 state（仅 Lost 允许重连）
+        // 2. 拒绝 persistent 会话（不静默降级为 standard，引导走 list_remote_sessions + attach_remote_session，C4）
+        if old_session
+            .handle()
+            .as_any()
+            .downcast_ref::<PersistentTerminalHandle>()
+            .is_some()
+        {
+            return Err(TermError::InvalidArgument(format!(
+                "session '{session_id}' is a persistent session; use list_remote_sessions + \
+                 attach_remote_session instead of reconnect_session"
+            )));
+        }
+
+        // 3. 检查 state（仅 Lost 允许重连）
         let current_state = old_session.state();
         if current_state != crate::domain::session::SessionState::Lost {
             tracing::info!(
@@ -1088,24 +1150,38 @@ impl SessionManager {
             });
         }
 
-        // 3. 记录 host + pty_size（close 前取出，close 后 session 不可用）
+        // 4. 防并发重连同一 session_id 泄漏连接（RAII 清理守卫）
+        struct ReconnectGuard<'a> {
+            set: &'a Mutex<std::collections::HashSet<String>>,
+            id: String,
+        }
+        impl Drop for ReconnectGuard<'_> {
+            fn drop(&mut self) {
+                self.set.lock().remove(&self.id);
+            }
+        }
+        {
+            let mut set = self.reconnecting.lock();
+            if !set.insert(session_id.to_string()) {
+                return Ok(ReconnectResult::Failed {
+                    session_id: session_id.to_string(),
+                    reason: "reconnect already in progress for this session".into(),
+                });
+            }
+        }
+        let _reconnect_guard = ReconnectGuard {
+            set: &self.reconnecting,
+            id: session_id.to_string(),
+        };
+
         let host_name = old_session.host().to_string();
         let pty_size = old_session.pty_size();
+        let old_name = old_session.name().map(str::to_string);
         let session_id_owned = session_id.to_string();
 
-        // 4. close 旧 session（清理 handle + abort read task）
-        //    注意：close 后旧 session 仍在 DashMap 中（state=Closed），
-        //    我们用 insert 覆盖它。
-        if let Err(e) = old_session.close().await {
-            tracing::warn!(
-                session = %session_id,
-                error = %e,
-                "reconnect_session: old session close failed (continuing)"
-            );
-        }
-
-        // 5. 重新解析 ssh config
-        let host = match sshconfig::resolve(&host_name).await {
+        // 5. 先解析 ssh config + 遵守 auth=password 策略 + 建立新连接，
+        //    成功后再关闭并替换旧 session（瞬时失败时旧 session 仍保留 Lost 可重试，C4）
+        let mut host = match sshconfig::resolve(&host_name).await {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!(
@@ -1120,15 +1196,34 @@ impl SessionManager {
             }
         };
 
-        // 6. provider.open 新建 handle（交互式 session，persistent=false）
+        let auth_mode = self.resolve_auth_mode(&host_name);
+        let password_secret = if auth_mode == AuthMode::Password {
+            match self.request_password(&host).await {
+                Ok(cred) => {
+                    if let Some(u) = cred.user {
+                        host.user = u;
+                    }
+                    Some(cred.secret)
+                }
+                Err(e) => {
+                    return Ok(ReconnectResult::Failed {
+                        session_id: session_id_owned,
+                        reason: format!("{e}"),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
         let handle = match self
             .provider
             .open(OpenTerminalRequest {
                 host: host.clone(),
                 pty_size,
                 persistent: false,
-                name: None,
-                password: None,
+                name: old_name.clone(),
+                password: password_secret,
             })
             .await
         {
@@ -1146,15 +1241,22 @@ impl SessionManager {
             }
         };
 
-        // 7. 新建 Session，复用旧 session_id（新 buffer）
-        let new_session = Arc::new(Session::new(
+        // 6. 新连接就绪后再关闭旧 session 并替换 DashMap entry
+        if let Err(e) = old_session.close().await {
+            tracing::warn!(
+                session = %session_id,
+                error = %e,
+                "reconnect_session: old session close failed (continuing)"
+            );
+        }
+
+        let new_session = Arc::new(Session::with_name(
             session_id_owned.clone(),
             host.name.clone(),
+            old_name,
             pty_size,
             handle,
         ));
-
-        // 8. 替换 DashMap entry
         self.sessions.insert(session_id_owned.clone(), new_session);
 
         tracing::info!(
@@ -1166,31 +1268,49 @@ impl SessionManager {
         Ok(ReconnectResult::Reconnected {
             session_id: session_id_owned,
             host: host.name,
-            cwd_restored: false, // MVP 不恢复 cwd（ADR-0010 §5）
+            cwd_restored: false,
         })
     }
 
     // ── 内部辅助 ──────────────────────────────────────────────────
 
-    /// 打开 SFTP channel 并返回 SftpProvider（Phase 2 提取的公共逻辑）。
+    /// 打开 SFTP channel（同时支持 standard SSH 会话与 persistent 会话，O3）。
     ///
-    /// 流程：get session → 下转 SshTerminalHandle → open_sftp_provider。
-    /// 调用方负责在操作完成后 `sftp.close()`。
+    /// 返回 `SftpLease`（Deref 到 `SftpProvider`），并在 drop 时自动释放按需建立的临时 SSH 连接。
     async fn open_sftp_for_session(
         &self,
         session_id: &str,
-    ) -> Result<crate::infrastructure::sftp::SftpProvider, TermError> {
+    ) -> Result<SftpLease, TermError> {
         let session = self.get_session(session_id)?;
         let handle = session.handle();
-        let ssh_handle = handle
+        if let Some(ssh_handle) = handle.as_any().downcast_ref::<SshTerminalHandle>() {
+            let sftp = ssh_handle.open_sftp_provider().await?;
+            return Ok(SftpLease { sftp, _conn: None });
+        }
+        if handle
             .as_any()
-            .downcast_ref::<SshTerminalHandle>()
-            .ok_or_else(|| {
-                TermError::InvalidArgument(format!(
-                    "session '{session_id}' does not support SFTP (non-SSH handle)"
-                ))
-            })?;
-        ssh_handle.open_sftp_provider().await
+            .downcast_ref::<PersistentTerminalHandle>()
+            .is_some()
+        {
+            let persistent_provider = self
+                .provider
+                .as_any()
+                .downcast_ref::<PersistentProvider>()
+                .ok_or_else(|| {
+                    TermError::InvalidArgument(format!(
+                        "session '{session_id}' does not support SFTP (no SSH provider)"
+                    ))
+                })?;
+            let host = sshconfig::resolve(session.host()).await?;
+            let (sftp, conn) = persistent_provider.ssh().open_sftp_session(&host).await?;
+            return Ok(SftpLease {
+                sftp,
+                _conn: Some(conn),
+            });
+        }
+        Err(TermError::InvalidArgument(format!(
+            "session '{session_id}' does not support SFTP (non-SSH handle)"
+        )))
     }
 
     fn get_session(&self, id: &str) -> Result<Arc<Session>, TermError> {
@@ -1220,6 +1340,35 @@ impl SessionManager {
             );
             self.sessions.remove(session_id);
         }
+    }
+
+    /// MCP server 退出时的优雅清理（L2）：
+    /// - Persistent 会话：调 `detach()` 保留远端 PTY，并释放本地 SSH proxy 连接
+    /// - Standard 会话：调 `close()` 干净断开远端 SSH/跳板机连接
+    /// 整体受 3 秒上限保护，避免某个半开连接拖慢进程退出。
+    pub async fn shutdown(&self) {
+        if let Some(task) = self.idle_reaper_task.lock().take() {
+            task.abort();
+        }
+        let ids: Vec<String> = self.sessions.iter().map(|e| e.key().clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        tracing::info!(count = ids.len(), "SessionManager: shutting down active sessions");
+        let work = async {
+            for id in ids {
+                if let Some((_, sess)) = self.sessions.remove(&id) {
+                    if let Some(persistent) =
+                        sess.handle().as_any().downcast_ref::<PersistentTerminalHandle>()
+                    {
+                        let _ = persistent.detach().await;
+                    } else {
+                        let _ = sess.close().await;
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), work).await;
     }
 
     /// Phase 2：调用 Policy 链拦截动作（PLAN.md §8）。
@@ -1341,6 +1490,15 @@ async fn sftp_remove_recursive(
         } else {
             format!("{}/{}", remote, entry.name)
         };
+        // 递归删除子项硬安全校验（防止递归删 `~/.ssh` 绕过 `authorized_keys` 硬禁，H-3）
+        if let Some(reason) = crate::application::path_policy::hard_safety_deny(
+            &child_path,
+            RemoteOperation::Delete,
+        ) {
+            return Err(TermError::RemotePathNotAllowed(format!(
+                "{reason}（recursive delete child: '{child_path}'）"
+            )));
+        }
         if entry.is_dir {
             Box::pin(sftp_remove_recursive(sftp, &child_path, depth + 1)).await?;
         } else {
@@ -1348,6 +1506,30 @@ async fn sftp_remove_recursive(
         }
     }
     sftp.rmdir(remote).await
+}
+
+/// SFTP 会话租约：对 standard 会话复用既有 SSH 连接；对 persistent 会话按需持有独立 SSH 连接。
+struct SftpLease {
+    sftp: crate::infrastructure::sftp::SftpProvider,
+    _conn: Option<crate::infrastructure::ssh::ConnectResult>,
+}
+
+impl std::ops::Deref for SftpLease {
+    type Target = crate::infrastructure::sftp::SftpProvider;
+    fn deref(&self) -> &Self::Target {
+        &self.sftp
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::provider::SftpCanonicalize for SftpLease {
+    async fn canonicalize(&self, path: &str) -> Result<String, TermError> {
+        self.sftp.canonicalize(path).await
+    }
+
+    async fn home(&self) -> Option<String> {
+        self.sftp.home().await
+    }
 }
 
 /// 从 Action + 状态描述构造 Policy 拒绝/需确认的原因字符串。
@@ -1427,16 +1609,20 @@ fn parse_remote_env(output: &str) -> Result<RemoteEnvInfo, TermError> {
     let body_end = start + end_rel;
     let body = &output[body_start..body_end];
 
-    let mut lines = body.lines().skip_while(|l| l.trim().is_empty());
-    let os = lines.next().unwrap_or("").trim().to_string();
-
+    let mut os = String::new();
     let mut shell = String::new();
     let mut path = String::new();
     let mut tools = Vec::new();
+    let mut first_untagged_seen = false;
 
-    for line in lines {
-        let line = line.trim();
-        if let Some(val) = line.strip_prefix("SHELL=") {
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("OS=") {
+            os = val.to_string();
+        } else if let Some(val) = line.strip_prefix("SHELL=") {
             shell = val.to_string();
         } else if let Some(val) = line.strip_prefix("PATH=") {
             path = val.to_string();
@@ -1449,6 +1635,10 @@ fn parse_remote_env(output: &str) -> Result<RemoteEnvInfo, TermError> {
                     installed,
                 });
             }
+        } else if !first_untagged_seen && os.is_empty() {
+            // 向后兼容旧格式（无 OS= 前缀的裸 uname -a 首行）
+            os = line.to_string();
+            first_untagged_seen = true;
         }
     }
 
@@ -1656,6 +1846,8 @@ mod tests {
             proxy_jump: None,
             user_known_hosts_files: vec![],
             strict_host_key_checking: "yes".into(),
+            identities_only: false,
+            identity_agent: None,
         }
     }
 

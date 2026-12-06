@@ -79,6 +79,7 @@ pub async fn resolve(alias: &str) -> Result<Host, TermError> {
         .arg("-G")
         .arg(alias)
         .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output();
     let output = match tokio::time::timeout(SSH_G_TIMEOUT, spawn).await {
         Ok(res) => res
@@ -101,16 +102,17 @@ pub async fn resolve(alias: &str) -> Result<Host, TermError> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut host = parse_ssh_g(alias, &stdout)?;
 
-    // 记忆的用户名优先于 ssh config User（用户在凭据对话框填写过一次即成为
-    // 该 host 的默认，最新优先；见 username_store 文档）
-    if let Some(remembered) = username_store::lookup(&host.hostname) {
-        tracing::debug!(
-            host = %host.hostname,
-            config_user = %host.user,
-            remembered_user = %remembered,
-            "sshconfig: 记忆的用户名覆盖 ssh config User"
-        );
-        host.user = remembered;
+    // 记忆的用户名优先于 ssh config User，但显式 `user@host` 始终由调用方决定，绝不覆盖
+    if !alias.contains('@') {
+        if let Some(remembered) = username_store::lookup(&host.hostname) {
+            tracing::debug!(
+                host = %host.hostname,
+                config_user = %host.user,
+                remembered_user = %remembered,
+                "sshconfig: 记忆的用户名覆盖 ssh config User"
+            );
+            host.user = remembered;
+        }
     }
 
     Ok(host)
@@ -157,42 +159,44 @@ fn parse_ssh_g(alias: &str, stdout: &str) -> Result<Host, TermError> {
         .filter(|v| !v.is_empty() && *v != "none")
         .cloned();
 
-    // identityfile：收集所有存在的文件（展开 ~），保持 ssh -G 输出顺序。
-    // Phase 1：支持多 IdentityFile 遍历（凭据优先级 SSH Agent > IdentityFile > HITL）。
     let identity_files: Vec<PathBuf> = multi
         .get("identityfile")
         .map(|files| {
             files
                 .iter()
-                .map(|s| expand_tilde(&normalize_msys_path(s, cfg!(windows))))
+                .map(|s| resolve_ssh_path(s, cfg!(windows)))
                 .filter(|p| p.is_file())
                 .collect()
         })
         .unwrap_or_default();
 
-    // userknownhostsfile：可能含多个空格分隔路径（OpenSSH 默认 `~/.ssh/known_hosts ~/.ssh/known_hosts2`）。
-    // Phase 2：收集全部路径并展开 ~（之前 Phase 1 仅取首个）。
-    // P3-6：按 OpenSSH token 语法切分 —— 双引号包裹的部分视为单个 token，
-    // 使含空格的路径（"C:\Users\my name\known_hosts"、"/home/my user/kh"）
-    // 不再被空白拆成多个 bogus 条目（与 identityfile 取整行 value 的处理同一精神）。
-    // 不做 is_file 过滤——known_hosts 缺失本身是有意义状态（host 未知 / TOFU 首次写入），
-    // 应让校验层报 "host 未知" 而非这里悄悄吞掉。空 Vec 表示 ssh -G 未输出该字段。
+    // userknownhostsfile：OpenSSH `ssh -G` 输出时会自动剥离引号（如 Windows 带空格用户名
+    // `C:\Users\John Doe\.ssh\known_hosts C:\Users\John Doe\.ssh\known_hosts2`），
+    // 故同时支持双引号 token 与无引号路径边界切分（W1）。
     let user_known_hosts_files: Vec<PathBuf> = single
         .get("userknownhostsfile")
         .map(|v| {
-            split_quoted_tokens(v)
+            split_known_hosts_tokens(v)
                 .iter()
-                .map(|s| expand_tilde(&normalize_msys_path(s, cfg!(windows))))
+                .map(|s| resolve_ssh_path(s, cfg!(windows)))
                 .collect()
         })
         .unwrap_or_default();
 
-    // stricthostkeychecking：ask / yes / no / accept-new（OpenSSH 默认 ask）。统一小写便于后续匹配。
-    // accept-new：TOFU——首次连接（host 不在 known_hosts）自动添加 key（Phase 2）。
     let strict_host_key_checking = single
         .get("stricthostkeychecking")
         .map(|v| v.to_ascii_lowercase())
         .unwrap_or_else(|| "ask".to_string());
+
+    let identities_only = single
+        .get("identitiesonly")
+        .map(|v| v.eq_ignore_ascii_case("yes"))
+        .unwrap_or(false);
+
+    let identity_agent = single
+        .get("identityagent")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
 
     Ok(Host {
         name: alias.to_string(),
@@ -203,12 +207,27 @@ fn parse_ssh_g(alias: &str, stdout: &str) -> Result<Host, TermError> {
         proxy_jump,
         user_known_hosts_files,
         strict_host_key_checking,
+        identities_only,
+        identity_agent,
     })
 }
 
-/// 展开 `~` 为用户 home 目录。非 `~` 开头原样返回。
+/// 统一解析 ssh -G 输出路径：先归一化 MSYS 盘符路径 → 展开 `~/` / `~\` → 若展开结果仍为 MSYS 路径再归一化（W2）。
+fn resolve_ssh_path(raw: &str, windows: bool) -> PathBuf {
+    let pre = normalize_msys_path(raw, windows);
+    let expanded = expand_tilde(&pre);
+    if windows {
+        let s = expanded.to_string_lossy();
+        let post = normalize_msys_path(&s, true);
+        PathBuf::from(post)
+    } else {
+        expanded
+    }
+}
+
+/// 展开 `~` / `~/` / `~\` 为用户 home 目录。非 `~` 开头原样返回。
 fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
         if let Some(home) = dirs_or_home() {
             return home.join(rest);
         }
@@ -296,11 +315,79 @@ fn split_quoted_tokens(value: &str) -> Vec<String> {
     tokens
 }
 
-/// 取 home 目录（不引入 dirs crate，用 std + 环境变量）。
+/// 切分 `userknownhostsfile` 多路径值（兼容双引号 + OpenSSH `ssh -G` 剥离引号后的含空格路径，W1）。
+///
+/// 实测 OpenSSH `ssh -G` 即使配置里写了引号，输出时也会去掉引号，例如 Windows 带空格用户名：
+/// `C:\Users\John Doe\.ssh\known_hosts C:\Users\John Doe\.ssh\known_hosts2`
+/// 或 Linux：`/tmp/my dir/known_hosts /home/u/.ssh/known_hosts2`。
+/// - 若含 `"`，走 `split_quoted_tokens`；
+/// - 否则若看起来像绝对/家目录路径开头，只在「空白后紧跟新路径起点」（`/`、`~/`、`~\`、
+///   `<drive>:\`、`<drive>:/`）处切分，保留路径内部的空格！
+fn split_known_hosts_tokens(value: &str) -> Vec<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.contains('"') {
+        return split_quoted_tokens(trimmed);
+    }
+    if !looks_like_path_start(trimmed) {
+        return split_quoted_tokens(trimmed);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut tokens = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let ws_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && looks_like_path_start(&trimmed[i..]) {
+                let seg = trimmed[start..ws_start].trim();
+                if !seg.is_empty() {
+                    tokens.push(seg.to_string());
+                }
+                start = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let last = trimmed[start..].trim();
+    if !last.is_empty() {
+        tokens.push(last.to_string());
+    }
+    tokens
+}
+
+fn looks_like_path_start(s: &str) -> bool {
+    if s.starts_with('/') || s.starts_with("~/") || s.starts_with("~\\") || s == "~" {
+        return true;
+    }
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+/// 取 home 目录：Windows 上优先 `dirs::home_dir()`（读 USERPROFILE，避开 Git Bash 的
+/// MSYS `HOME=/c/Users/...`），Unix 上继续优先 `HOME`（保持单测覆盖能力）。
 fn dirs_or_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    #[cfg(windows)]
+    {
+        dirs::home_dir().or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(normalize_msys_path(&h, true)))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -925,5 +1012,28 @@ port 22
         let mut host = parse_ssh_g("testhost", SAMPLE_G).unwrap();
         apply_remembered_user(&mut host, None);
         assert_eq!(host.user, "testuser");
+    }
+
+    #[test]
+    fn parse_user_known_hosts_unquoted_windows_spaced_paths() {
+        let g = "user u\nhostname h\nport 22\nuserknownhostsfile C:\\Users\\John Doe\\.ssh\\known_hosts C:\\Users\\John Doe\\.ssh\\known_hosts2\n";
+        let host = parse_ssh_g("winhost", g).unwrap();
+        assert_eq!(host.user_known_hosts_files.len(), 2);
+        assert_eq!(
+            host.user_known_hosts_files[0],
+            PathBuf::from(r"C:\Users\John Doe\.ssh\known_hosts")
+        );
+        assert_eq!(
+            host.user_known_hosts_files[1],
+            PathBuf::from(r"C:\Users\John Doe\.ssh\known_hosts2")
+        );
+    }
+
+    #[test]
+    fn parse_identities_only_and_identity_agent() {
+        let g = "user u\nhostname h\nport 22\nidentitiesonly yes\nidentityagent none\n";
+        let host = parse_ssh_g("strictkey", g).unwrap();
+        assert!(host.identities_only);
+        assert_eq!(host.identity_agent.as_deref(), Some("none"));
     }
 }

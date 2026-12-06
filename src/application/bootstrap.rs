@@ -103,28 +103,29 @@ impl BootstrapHost {
         let host = sshconfig::resolve(host_alias).await?;
 
         // 步骤 2-3：连接（不认证，内部校验 host key）+ 尝试 key 认证
-        let connected = ssh::connect_unauthenticated(&host).await?;
-        let mut session = connected.handle;
-
-        let key_auth_result =
-            ssh::authenticate_session(&mut session, &host.user, &host.identity_files).await;
+        // 保留 connected 整体存活，确保 ProxyJump 跳板机隧道在 session 使用期间不断开
+        let mut connected = ssh::connect_unauthenticated(&host).await?;
+        let key_auth_result = ssh::authenticate_session_with_options(
+            &mut connected.handle,
+            &host.user,
+            &host.identity_files,
+            host.identities_only,
+            host.identity_agent.as_deref(),
+        )
+        .await;
 
         match key_auth_result {
             Ok(via) => {
-                // 已有可用 key 认证，无需 bootstrap
                 return Ok(BootstrapResult::AlreadyConfigured {
                     host: host_alias.to_string(),
                     authentication: "public_key".into(),
                     identity_source: via.to_string(),
                 });
             }
-            Err(TermError::AuthFailed) => {
-                // key 认证失败，继续 bootstrap 流程
-            }
+            Err(TermError::AuthFailed) => {}
             Err(e) => return Err(e),
         }
-        // session 认证失败后可能不可用，drop 它
-        drop(session);
+        drop(connected);
 
         // 步骤 4：确保有 IdentityFile（无则生成 ed25519 keypair）
         let key_path = ensure_identity_file(&host).await?;
@@ -174,12 +175,21 @@ impl BootstrapHost {
             );
         }
 
-        // 步骤 6：重连 + 密码认证（用有效用户名）
-        let connected = ssh::connect_unauthenticated(&host).await?;
-        let mut session = connected.handle;
-        let ok =
-            ssh::authenticate_with_password(&mut session, &effective_user, cred.secret.reveal())
-                .await?;
+        // 步骤 6：重连 + 密码认证（用有效用户名 + 30s 超时保护）
+        let mut connected = ssh::connect_unauthenticated(&host).await?;
+        let ok = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            ssh::authenticate_with_password(
+                &mut connected.handle,
+                &effective_user,
+                cred.secret.reveal(),
+            ),
+        )
+        .await
+        .map_err(|_| TermError::OperationTimeout {
+            operation: "bootstrap.authenticate_with_password".into(),
+            session_id: None,
+        })??;
         drop(cred); // 立即 Zeroize
 
         if !ok {
@@ -188,25 +198,30 @@ impl BootstrapHost {
             });
         }
 
-        // 密码认证成功：记住该 host 的用户名（最新优先，下次连接作为默认；
-        // 记忆失败仅 warn，不影响 bootstrap 结果）
-        username_store::remember(&host.hostname, &effective_user);
+        // 密码认证成功：记住该 host 的用户名（仅当不是显式 user@host 别名）
+        if !host_alias.contains('@') {
+            username_store::remember(&host.hostname, &effective_user);
+        }
 
         // 步骤 7：部署公钥到远端 authorized_keys（幂等）
-        // 部署命令以已认证用户身份在远端执行（~ 展开是远端侧的），无需改动
         let public_key = read_public_key(&key_path).await?;
-        deploy_public_key(&mut session, &public_key).await?;
+        deploy_public_key(&mut connected.handle, &public_key).await?;
 
         // 步骤 8：关闭密码连接
-        drop(session);
+        drop(connected);
 
         // 步骤 9：重连 + key 认证验证（key 部署到了 effective_user 的 authorized_keys）
-        let connected = ssh::connect_unauthenticated(&host).await?;
-        let mut session = connected.handle;
-        // host.identity_files 可能为空（刚生成的 key），用实际 key_path
+        let mut connected = ssh::connect_unauthenticated(&host).await?;
         let identity_files = vec![key_path];
-        let via =
-            match ssh::authenticate_session(&mut session, &effective_user, &identity_files).await {
+        let via = match ssh::authenticate_session_with_options(
+            &mut connected.handle,
+            &effective_user,
+            &identity_files,
+            host.identities_only,
+            host.identity_agent.as_deref(),
+        )
+        .await
+        {
                 Ok(v) => v,
                 Err(TermError::AuthFailed) => {
                     return Ok(BootstrapResult::BootstrapFailed {
@@ -242,10 +257,12 @@ async fn ensure_identity_file(host: &Host) -> Result<PathBuf, TermError> {
         return Ok(first.clone());
     }
 
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|_| TermError::InvalidArgument("cannot determine home dir".into()))?;
-    let ssh_dir = PathBuf::from(home).join(".ssh");
+    // Windows 优先 dirs::home_dir()（读 USERPROFILE），避免 Git Bash 设置 MSYS
+    // HOME=/c/Users/... 导致 Windows std::fs 找不到密钥或重复覆盖已有 key
+    let home = dirs::home_dir().ok_or_else(|| {
+        TermError::InvalidArgument("cannot determine home dir".into())
+    })?;
+    let ssh_dir = home.join(".ssh");
     let key_path = ssh_dir.join("id_ed25519");
 
     if key_path.exists() {
@@ -261,10 +278,17 @@ async fn ensure_identity_file(host: &Host) -> Result<PathBuf, TermError> {
             key_path.display()
         ))
     })?;
-    let output = tokio::process::Command::new("ssh-keygen")
+    let keygen_fut = tokio::process::Command::new("ssh-keygen")
         .args(["-t", "ed25519", "-f", key_path_str, "-N", "", "-q"])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), keygen_fut)
         .await
+        .map_err(|_| TermError::OperationTimeout {
+            operation: "ssh-keygen".into(),
+            session_id: None,
+        })?
         .map_err(|e| TermError::InvalidArgument(format!("ssh-keygen failed: {e}")))?;
     if !output.status.success() {
         return Err(TermError::InvalidArgument(format!(
@@ -276,11 +300,28 @@ async fn ensure_identity_file(host: &Host) -> Result<PathBuf, TermError> {
 }
 
 /// 读取公钥文件内容（`<key_path>.pub`），trim 尾部换行。
+///
+/// 必须通过 OsString 追加 `.pub` 而非 `with_extension("pub")`（后者会把
+/// `id_ed25519.work` 变成 `id_ed25519.pub` 误部署其他密钥！）。若 `.pub` 不存在
+/// 且私钥无密码，回退从私钥直接推导 OpenSSH 公钥行。
 async fn read_public_key(key_path: &Path) -> Result<String, TermError> {
-    let content = tokio::fs::read_to_string(key_path.with_extension("pub"))
-        .await
-        .map_err(|e| TermError::InvalidArgument(format!("read public key: {e}")))?;
-    Ok(content.trim().to_string())
+    let mut pub_os = key_path.as_os_str().to_os_string();
+    pub_os.push(".pub");
+    let pub_path = PathBuf::from(pub_os);
+    match tokio::fs::read_to_string(&pub_path).await {
+        Ok(content) => Ok(content.trim().to_string()),
+        Err(read_err) => {
+            if let Ok(secret_key) = russh::keys::load_secret_key(key_path, None) {
+                if let Ok(openssh_pub) = secret_key.public_key().to_openssh() {
+                    return Ok(openssh_pub.trim().to_string());
+                }
+            }
+            Err(TermError::InvalidArgument(format!(
+                "read public key '{}': {read_err}",
+                pub_path.display()
+            )))
+        }
+    }
 }
 
 /// shell 单引号字面量转义（POSIX sh）。
@@ -302,9 +343,11 @@ fn shell_single_quote(s: &str) -> String {
 ///   追加路径不含任何可被 shell 解释的原始内容；grep 模式经
 ///   `shell_single_quote` 转义为字面量。
 fn build_deploy_public_key_cmd(public_key: &str) -> String {
-    let key_b64 = BASE64_STANDARD.encode(public_key.as_bytes());
+    // 编码含结尾换行的公钥行，并在追加前确保非空文件末行先换行（防止与旧 key 粘连破坏双方，P0-10）
+    let key_with_nl = format!("{public_key}\n");
+    let key_b64 = BASE64_STANDARD.encode(key_with_nl.as_bytes());
     format!(
-        r#"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && grep -qFe {key_pattern} ~/.ssh/authorized_keys || printf '%s' {b64} | base64 -d >> ~/.ssh/authorized_keys"#,
+        r#"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qFe {key_pattern} ~/.ssh/authorized_keys || {{ [ ! -s ~/.ssh/authorized_keys ] || [ -z "$(tail -c 1 ~/.ssh/authorized_keys)" ] || printf '\n' >> ~/.ssh/authorized_keys; printf '%s' {b64} | base64 -d >> ~/.ssh/authorized_keys; }})"#,
         key_pattern = shell_single_quote(public_key),
         b64 = shell_single_quote(&key_b64),
     )
@@ -319,30 +362,46 @@ async fn deploy_public_key(
     session: &mut Handle<SshClientHandler>,
     public_key: &str,
 ) -> Result<(), TermError> {
-    let mut channel = session
-        .channel_open_session()
+    const DEPLOY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    let mut channel = tokio::time::timeout(DEPLOY_TIMEOUT, session.channel_open_session())
         .await
+        .map_err(|_| TermError::OperationTimeout {
+            operation: "deploy_public_key.channel_open".into(),
+            session_id: None,
+        })?
         .map_err(|e| TermError::ChannelError(format!("open channel: {e}")))?;
 
     let cmd = build_deploy_public_key_cmd(public_key);
 
-    channel
-        .exec(true, cmd.as_str())
+    tokio::time::timeout(DEPLOY_TIMEOUT, channel.exec(true, cmd.as_str()))
         .await
+        .map_err(|_| TermError::OperationTimeout {
+            operation: "deploy_public_key.exec".into(),
+            session_id: None,
+        })?
         .map_err(|e| TermError::ChannelError(format!("exec: {e}")))?;
 
     let mut exit_code: Option<u32> = None;
-    loop {
-        match channel.wait().await {
-            Some(ChannelMsg::ExitStatus { exit_status }) => {
-                exit_code = Some(exit_status);
+    let wait_res = tokio::time::timeout(DEPLOY_TIMEOUT, async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    exit_code = Some(exit_status);
+                }
+                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                Some(_) => continue,
             }
-            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-            Some(_) => continue,
         }
+    })
+    .await;
+    if wait_res.is_err() {
+        return Err(TermError::OperationTimeout {
+            operation: "deploy_public_key.wait".into(),
+            session_id: None,
+        });
     }
 
-    let _ = channel.eof().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), channel.eof()).await;
 
     match exit_code {
         Some(0) | None => Ok(()),
@@ -442,8 +501,8 @@ mod tests {
     fn deploy_cmd_appends_via_base64_and_escapes_grep_pattern() {
         let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI user@host";
         let cmd = build_deploy_public_key_cmd(key);
-        // 追加走 base64 解码，原文不进入 shell 可解释位置
-        let expected_b64 = BASE64_STANDARD.encode(key.as_bytes());
+        // 追加走 base64 解码（含结尾换行），原文不进入 shell 可解释位置
+        let expected_b64 = BASE64_STANDARD.encode(format!("{key}\n").as_bytes());
         assert!(
             cmd.contains(&format!(
                 "printf '%s' {}",
@@ -476,7 +535,7 @@ mod tests {
         assert!(cmd.contains("'\\''"), "应含 \\'\\'' 转义序列: {cmd}");
         // 追加路径只含 base64（原文不出现在 echo/printf 的可解释位置）
         assert!(!cmd.contains("echo '"));
-        let b64 = BASE64_STANDARD.encode(malicious.as_bytes());
+        let b64 = BASE64_STANDARD.encode(format!("{malicious}\n").as_bytes());
         assert!(!b64.contains('\''), "base64 输出不应含引号");
         assert!(cmd.contains(shell_single_quote(&b64).as_str()));
     }

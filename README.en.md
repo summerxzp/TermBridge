@@ -77,7 +77,7 @@ Archive contents (flat archive — files are extracted directly to the extractio
 ├── SKILL.md                  Agent Skill
 ├── README.txt                Quick start
 └── resources/agentd/
-    └── linux-x86_64/         Remote daemon (musl static, runs on any Linux distro; auto-deployed by bootstrap_host, no manual action needed)
+    └── linux-x86_64/         Remote daemon (musl static, runs on any Linux distro; auto-deployed by open_session(persistent=true), no manual action needed)
 ```
 
 ### Option 3: Build from Source
@@ -158,9 +158,9 @@ The password prompt is chosen per environment (ADR-0019), preferring channels th
 
 > Full workflow: [docs/getting-started.md](docs/getting-started.md)
 
-## Tool List (20 tools)
+## Tool List (22 tools)
 
-TermBridge exposes 20 tools to MCP clients, categorized by function:
+TermBridge exposes 22 tools to MCP clients, categorized by function:
 
 > `get_info` (serverInfo metadata returned by the MCP `initialize` handshake) is not a
 > `tools/list` tool and is not counted.
@@ -175,7 +175,8 @@ TermBridge exposes 20 tools to MCP clients, categorized by function:
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `open_session` | `host`, `persistent?` | Establish SSH + PTY session, returns `session_id`. `persistent=true` enables remote daemon for cross-restart persistence |
+| `list_sessions` | (none) | List all local sessions managed by this MCP server instance (`session_id`, `host`, `name`, `state`, PTY size, `written`, `approval_mode`) |
+| `open_session` | `host`, `persistent?`, `rows?`, `cols?`, `name?` | Establish SSH + PTY session, returns `session_id`. `persistent=true` enables remote daemon for cross-restart persistence |
 | `send_input` | `session_id`, `data` | Send text to PTY stdin (`\n` for Enter, sent immediately without waiting for command completion) |
 | `read_output` | `session_id`, `wait_for?`/`tail_lines?`/`since_cursor?`, `timeout_secs?`, `strip_ansi?` | Read PTY output, supports 4 modes: settle / wait_for / tail_lines / since_cursor. `strip_ansi=true` strips terminal control sequences (CSI/OSC/DCS), RingBuffer keeps raw bytes unchanged. Returns `session_state` field (`ready`/`lost`/`closing`/`closed`) for Agent disconnect awareness |
 | `send_control` | `session_id`, `control_key` | Send control keys: `ctrl+c` / `ctrl+d` / `ctrl+z` / `tab` / `enter` / `escape` |
@@ -189,7 +190,7 @@ TermBridge exposes 20 tools to MCP clients, categorized by function:
 |---|---|
 | `sftp_transfer` | Single file upload / download (download uses atomic write: temp + fsync + rename) |
 | `sftp_mkdir` | Create remote directory (mode as octal string e.g. `"755"`) |
-| `sftp_list` | List remote directory contents (name/type/size/permissions) |
+| `sftp_list` | List remote directory contents (name/type/size/permissions; supports `limit`, default 500, returns `total_entries` and `truncated`) |
 | `sftp_remove` | Delete remote file or directory (`recursive=true` for directory tree, system directories protected) |
 | `sftp_chmod` | Change remote file/directory permissions (mode as octal string e.g. `"644"`) |
 | `sftp_transfer_dir` | Recursive directory upload/download, auto-creates target directories, skips symlinks, returns file count |
@@ -207,6 +208,7 @@ TermBridge exposes 20 tools to MCP clients, categorized by function:
 | `list_remote_sessions` | List all sessions on remote daemon (including detached) |
 | `attach_remote_session` | Attach to an existing remote session (cross-MCP reconnect) |
 | `detach_session` | Detach persistent session (keeps remote PTY, releases local connection) |
+| `restart_remote_daemon` | Redeploy and restart the remote `termbridge-agentd` daemon (applies upgrades; kills sessions attached to the old daemon) |
 
 ### Observability
 
@@ -437,6 +439,9 @@ TermBridge Runtime supports three consumers, all following Agent Terminal Protoc
 | [0015](docs/adr/0015-provider-api-freeze.md) | Provider API Freeze | Accepted |
 | [0016](docs/adr/0016-runtime-freeze.md) | Runtime Freeze | Accepted |
 | [0017](docs/adr/0017-host-connection-policy.md) | Host Connection Policy | Accepted |
+| [0018](docs/adr/0018-local-control-plane.md) | Local Control Plane | Accepted |
+| [0019](docs/adr/0019-unix-credential-prompt-fallback.md) | Unix Credential Prompt Fallback | Accepted |
+| [0020](docs/adr/0020-platform-binary-compatibility-baseline.md) | Platform Binary Compatibility Baseline | Accepted |
 
 ## Project Structure
 

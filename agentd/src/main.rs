@@ -79,23 +79,43 @@ async fn main() -> Result<()> {
 // bootstrap
 // ───────────────────────────────────────────────────────────────────────────
 
-/// bootstrap 模式：检查 daemon 是否已运行 → 否则 fork + serve
+/// bootstrap 模式：加文件锁防并发竞态，检查 daemon 是否已运行 → 否则 spawn serve
 async fn bootstrap(sock: Option<PathBuf>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+
     let socket_path = sock.unwrap_or_else(default_socket_path);
     let pid_path = default_pid_path();
 
-    // 确保 runtime 目录存在
+    // 确保 runtime 目录存在并收紧权限（0700）
     if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent).ok();
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     if let Some(parent) = pid_path.parent() {
-        std::fs::create_dir_all(parent).ok();
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+
+    // 用 flock 串行化并发 bootstrap，避免双 spawn 覆盖 socket/pid 留下孤儿 daemon
+    let lock_path = pid_path
+        .parent()
+        .map(|p| p.join("bootstrap.lock"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/termbridge-bootstrap.lock"));
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock_path)
+        .ok();
+    if let Some(ref f) = lock_file {
+        unsafe {
+            libc::flock(f.as_raw_fd(), libc::LOCK_EX);
+        }
     }
 
     // 检查 socket 是否已活跃（connect 试一下）
     if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
         // daemon 已运行，直接返回现有信息
-        // MVP：不通过 hello 获取 daemon_id（避免开 RPC 会话），返回 "existing"
         let resp = serde_json::json!({
             "daemon_id": "existing",
             "socket": socket_path,
@@ -120,13 +140,24 @@ async fn bootstrap(sock: Option<PathBuf>) -> Result<()> {
     std::fs::write(&pid_path, format!("{}", child_pid))
         .with_context(|| format!("写 pid 文件失败: {:?}", pid_path))?;
 
-    // 等待子进程 socket 就绪（最多 3 秒），确保 client 连接时 daemon 已监听
+    // 等待子进程 socket 就绪（最多 3 秒），超时必须显式失败，不能伪装成功
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut ready = false;
     while std::time::Instant::now() < deadline {
         if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
+            ready = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    drop(lock_file);
+
+    if !ready {
+        anyhow::bail!(
+            "agentd serve (pid {}) 未能在 3s 内就绪: socket {:?} 无法连接",
+            child_pid,
+            socket_path
+        );
     }
 
     // 父进程：写 stdout 握手响应后 exit（SSH channel 关闭）
@@ -146,6 +177,8 @@ async fn bootstrap(sock: Option<PathBuf>) -> Result<()> {
 
 /// proxy 模式：stdio ↔ socket 双向字节流透传
 async fn proxy(sock: Option<PathBuf>) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
     let socket_path = sock.unwrap_or_else(default_socket_path);
     let mut socket = tokio::net::UnixStream::connect(&socket_path)
         .await
@@ -153,33 +186,40 @@ async fn proxy(sock: Option<PathBuf>) -> Result<()> {
 
     // split socket + stdin/stdout
     let (mut socket_read, mut socket_write) = socket.split();
-    let stdin = tokio::io::stdin();
-    let stdout = tokio::io::stdout();
-    let (mut stdin, mut stdout) = (stdin, stdout);
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
 
-    // stdin → socket_write（client → daemon）
     let to_socket = async {
-        tokio::io::copy(&mut stdin, &mut socket_write).await
+        let r = tokio::io::copy(&mut stdin, &mut socket_write).await;
+        let _ = socket_write.shutdown().await;
+        r
     };
-    // socket_read → stdout（daemon → client）
     let to_stdout = async {
-        tokio::io::copy(&mut socket_read, &mut stdout).await
+        let r = tokio::io::copy(&mut socket_read, &mut stdout).await;
+        let _ = stdout.flush().await;
+        r
     };
+    tokio::pin!(to_socket);
+    tokio::pin!(to_stdout);
 
-    // 任一端 EOF 退出
+    // stdin 先 EOF：半关闭写端后短暂排空在途响应再退；
+    // socket 先 EOF：flush stdout 后直接 exit(0)，避免 tokio runtime 退出时阻塞等
+    // blocking pool 里挂在 read(0) 上的 stdin 线程。
     tokio::select! {
-        res = to_socket => {
+        res = &mut to_socket => {
             if let Err(e) = res {
                 warn!("stdin → socket 透传错误: {}", e);
             }
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut to_stdout).await;
+            Ok(())
         }
-        res = to_stdout => {
+        res = &mut to_stdout => {
             if let Err(e) = res {
                 warn!("socket → stdout 透传错误: {}", e);
             }
+            std::process::exit(0);
         }
     }
-    Ok(())
 }
 
 // ───────────────────────────────────────────────────────────────────────────

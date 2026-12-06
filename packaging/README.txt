@@ -21,7 +21,8 @@ termbridge-auth-helper    Credential helper (must be in same directory as termbr
 mcp-config.json           MCP server configuration template
 SKILL.md                  Agent Terminal Protocol operational guide
 resources/agentd/         Remote daemon binary (auto-deployed to target host by
-                          bootstrap_host, do not run locally; Linux x86_64 only)
+                          open_session(persistent=true), do not run locally;
+                          Linux x86_64 only)
 
 Upgrading
 ---------

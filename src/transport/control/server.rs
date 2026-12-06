@@ -76,10 +76,9 @@ impl ControlServer {
             }
         }
 
-        // 确保父目录存在（bind 不创建父目录；XDG_RUNTIME_DIR 未设置时
-        // 兜底 /tmp 下的 termbridge 目录可能不存在）
+        // 确保父目录存在且权限安全（0700 + 校验归属当前 euid，与 instance.rs 统一，P0-9）
         if let Some(parent) = std::path::Path::new(&endpoint).parent() {
-            std::fs::create_dir_all(parent)?;
+            super::instance::ensure_secure_control_dir(parent)?;
         }
 
         let listener = UnixListener::bind(&endpoint)?;
@@ -181,35 +180,44 @@ impl ControlServer {
         loop {
             // 等待客户端连接当前实例
             if let Err(e) = server.connect().await {
-                tracing::warn!(error = %e, "Control IPC pipe connect error");
+                tracing::warn!(error = %e, "Control IPC pipe connect error, recreating instance");
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                match create_pipe_instance(&endpoint, false) {
+                    Ok(replacement) => server = replacement,
+                    Err(ce) => {
+                        tracing::error!(error = %ce, "Control IPC pipe recreate failed");
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
                 continue;
             }
 
-            // 当前实例已被客户端占用：先创建下一实例（后续实例不带
-            // FILE_FLAG_FIRST_PIPE_INSTANCE，同名 pipe 由本进程持有），
-            // 再把当前实例交给连接 task
-            let next = match create_pipe_instance(&endpoint, false) {
-                Ok(s) => s,
-                Err(e) => {
-                    // 无法创建新实例意味着后续客户端无法连接，监听终止
-                    tracing::error!(
-                        error = %e,
-                        endpoint = %endpoint,
-                        "Control IPC: create pipe instance failed, listener aborting"
-                    );
-                    return;
-                }
-            };
-
+            // 已连接客户端立即交由独立 task 处理，再循环重试创建下一实例（防瞬时错误中断监听）
+            let connected = server;
             let h = Arc::clone(&handler);
             let t = token.clone();
             tokio::spawn(async move {
-                if let Err(e) = Self::handle_connection_pipe(server, h, t).await {
+                if let Err(e) = Self::handle_connection_pipe(connected, h, t).await {
                     tracing::warn!(error = %e, "Control IPC connection error");
                 }
             });
-            server = next;
+
+            loop {
+                match create_pipe_instance(&endpoint, false) {
+                    Ok(s) => {
+                        server = s;
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            endpoint = %endpoint,
+                            "Control IPC: create next pipe instance failed, retrying"
+                        );
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
         }
     }
 
@@ -256,17 +264,19 @@ impl ControlServer {
         //    token 本身为 128-bit CSPRNG（枚举空间不可行），限速是二道防线。
         const MAX_HELLO_ATTEMPTS: u32 = 5;
         const HELLO_FAIL_DELAY: Duration = Duration::from_millis(250);
+        const MAX_LINE_BYTES: usize = 64 * 1024;
+        const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
         let mut authenticated = false;
         for attempt in 1..=MAX_HELLO_ATTEMPTS {
-            line.clear();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 {
-                return Ok(()); // 连接立即关闭
-            }
+            let Some(trimmed) =
+                read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES, READ_TIMEOUT).await?
+            else {
+                return Ok(()); // EOF 或超时
+            };
 
             // 解析失败与 token 错误同样计入失败次数（对恶意/失步客户端无差别限速）
-            let parsed: Option<HelloRequest> = serde_json::from_str(line.trim()).ok();
+            let parsed: Option<HelloRequest> = serde_json::from_str(trimmed).ok();
             if parsed
                 .as_ref()
                 .map(|h| h.token == token)
@@ -290,6 +300,7 @@ impl ControlServer {
                 .write_all(serde_json::to_string(&resp)?.as_bytes())
                 .await?;
             write_half.write_all(b"\n").await?;
+            write_half.flush().await?;
         }
 
         if !authenticated {
@@ -306,16 +317,17 @@ impl ControlServer {
             .write_all(serde_json::to_string(&hello_resp)?.as_bytes())
             .await?;
         write_half.write_all(b"\n").await?;
+        write_half.flush().await?;
 
         // 2. 处理后续 JSON-RPC 请求
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 {
-                break; // EOF
-            }
+            let Some(trimmed) =
+                read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES, READ_TIMEOUT).await?
+            else {
+                break; // EOF 或空闲超时
+            };
 
-            let req: ControlRequest = match serde_json::from_str(line.trim()) {
+            let req: ControlRequest = match serde_json::from_str(trimmed) {
                 Ok(r) => r,
                 Err(e) => {
                     let resp = ControlResponse::Err {
@@ -330,6 +342,7 @@ impl ControlServer {
                         .write_all(serde_json::to_string(&resp)?.as_bytes())
                         .await?;
                     write_half.write_all(b"\n").await?;
+                    write_half.flush().await?;
                     continue;
                 }
             };
@@ -339,6 +352,7 @@ impl ControlServer {
                 .write_all(serde_json::to_string(&resp)?.as_bytes())
                 .await?;
             write_half.write_all(b"\n").await?;
+            write_half.flush().await?;
         }
 
         Ok(())
@@ -444,11 +458,36 @@ fn generate_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// 有界 + 带超时读取一行（防止失控客户端 OOM 或长期占槽）。
+async fn read_bounded_line<'a, R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &'a mut String,
+    max_bytes: usize,
+    timeout_dur: Duration,
+) -> std::io::Result<Option<&'a str>> {
+    use tokio::io::AsyncReadExt;
+    buf.clear();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = match tokio::time::timeout(timeout_dur, limited.read_line(buf)).await {
+        Ok(res) => res?,
+        Err(_) => return Ok(None),
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "control IPC line exceeds maximum length",
+        ));
+    }
+    Ok(Some(buf.trim()))
+}
+
 /// 生成 IPC 端点路径。
 ///
-/// 端点 ID 含完整 pid + 随机后缀，保证跨进程唯一：早期实现取 token 前 6 个
-/// hex 字符（仅 24 bit），pid ≥ 2^24 时不同进程可能碰撞，`start_unix` 的无条件
-/// remove_file 会删掉其他存活实例的 socket（现已改为 liveness probe，双保险）。
+/// 端点 ID 含完整 pid + 随机后缀，保证跨进程唯一。Unix 下目录与 `instance.rs::control_dir()`
+/// 完全统一，避免 `XDG_RUNTIME_DIR` 缺省或 `TMPDIR` 生效时 socket 与 discovery 文件落入不同目录（P0-9）。
 fn generate_endpoint() -> String {
     use rand::Rng;
     let mut suffix = [0u8; 4];
@@ -459,12 +498,12 @@ fn generate_endpoint() -> String {
         suffix.iter().map(|b| format!("{b:02x}")).collect::<String>()
     );
     if cfg!(target_os = "linux") || cfg!(target_os = "macos") {
-        // $XDG_RUNTIME_DIR/termbridge/mcp-<pid>-<rand>.sock
-        let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-        format!("{base}/termbridge/mcp-{id}.sock")
+        super::instance::control_dir()
+            .join(format!("mcp-{id}.sock"))
+            .to_string_lossy()
+            .into_owned()
     } else {
-        // Windows Named Pipe：\\.\pipe\termbridge-mcp-<pid>-<rand>（ADR-0018 修订后
-        // 即真实端点，带当前用户 SID DACL；此前 TCP loopback 版本会丢弃此值）
+        // Windows Named Pipe：\\.\pipe\termbridge-mcp-<pid>-<rand>
         format!("\\\\.\\pipe\\termbridge-mcp-{id}")
     }
 }
@@ -664,8 +703,8 @@ fn create_pipe_instance(endpoint: &str, first: bool) -> std::io::Result<NamedPip
         FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
-        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-        PIPE_WAIT,
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
 
     let sddl = build_pipe_sddl()?;
@@ -680,8 +719,9 @@ fn create_pipe_instance(endpoint: &str, first: bool) -> std::io::Result<NamedPip
         } else {
             0
         };
-    // BYTE 模式与 handle_connection 的行协议（newline-delimited JSON）匹配
-    let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
+    // BYTE 模式 + PIPE_REJECT_REMOTE_CLIENTS：严格拒绝经 SMB 网络的远程管道连接（W4）
+    let pipe_mode =
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
 
     // SAFETY: name_w / sa 为合法栈数据且在调用期间存活（SD 内容由系统复制）；
     // 返回句柄为新建 pipe 实例的所有权句柄，失败时为 INVALID_HANDLE_VALUE

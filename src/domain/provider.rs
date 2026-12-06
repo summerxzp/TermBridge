@@ -66,6 +66,11 @@ pub struct Host {
     /// - `accept-new`：TOFU——首次连接（host 不在 known_hosts）自动添加 key，已知主机正常校验（Phase 2）
     /// - `no`：接受任意 key（仅 WARN，不安全）
     pub strict_host_key_checking: String,
+    /// `IdentitiesOnly yes`：仅尝试配置中列出的 IdentityFile（及 agent 中匹配的对应公钥），
+    /// 避免 ssh-agent 密钥过多时耗尽 sshd MaxAuthTries（默认 6）导致断开。
+    pub identities_only: bool,
+    /// `IdentityAgent`：自定义 SSH Agent 路径（Unix socket / Windows named pipe）或 `"none"` 禁用。
+    pub identity_agent: Option<String>,
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -110,12 +115,12 @@ impl ControlKey {
     }
 
     /// 字符串名 → ControlKey（MCP send_control 参数解析用）
-    /// 接受 "ctrl+c" / "ctrl+c" 等大小写无关形式。
+    /// 同时兼容 "ctrl+c" 与 "ctrl_c"（大小写无关）。
     pub fn from_name(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
-            "ctrl+c" | "c" => Some(Self::CtrlC),
-            "ctrl+d" | "d" => Some(Self::CtrlD),
-            "ctrl+z" | "z" => Some(Self::CtrlZ),
+            "ctrl+c" | "ctrl_c" | "c" => Some(Self::CtrlC),
+            "ctrl+d" | "ctrl_d" | "d" => Some(Self::CtrlD),
+            "ctrl+z" | "ctrl_z" | "z" => Some(Self::CtrlZ),
             "tab" => Some(Self::Tab),
             "enter" => Some(Self::Enter),
             "escape" | "esc" => Some(Self::Escape),

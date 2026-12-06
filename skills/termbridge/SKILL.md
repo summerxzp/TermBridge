@@ -124,7 +124,7 @@ printf '\n__TB_DONE__:%s:%s\n' "$REQID" "$?"
 
 On timeout, choose:
 - **Continue waiting** → call `read_output(wait_for=marker)` again
-- **Interrupt** → `send_control("ctrl_c")`, then `read_output` to confirm
+- **Interrupt** → `send_control("ctrl+c")`, then `read_output` to confirm
 - **Let it run in background** → use `since_cursor` to poll periodically
 
 **Never auto-retry on timeout.** The original command may still be running; retrying creates duplicate execution.
@@ -163,8 +163,8 @@ These programs occupy the foreground PTY and never return to shell, so markers n
 | Type | Examples | Exit with |
 |------|----------|-----------|
 | Full-screen TUI | `vim`, `nano`, `htop`, `top`, `less` | `:q` / `q` |
-| Long-running monitor | `tail -f`, `journalctl -f`, `watch` | `send_control("ctrl_c")` |
-| Nested shell | `ssh`, `bash`, `python`, `mysql` | `exit` / `send_control("ctrl_d")` |
+| Long-running monitor | `tail -f`, `journalctl -f`, `watch` | `send_control("ctrl+c")` |
+| Nested shell | `ssh`, `bash`, `python`, `mysql` | `exit` / `send_control("ctrl+d")` |
 | Interactive prompt | `read -p`, `passwd`, `sudo` (no TTY) | complete input, returns to shell |
 
 For these, do NOT use completion markers. Use application-specific exit keys or `send_control`.
@@ -207,13 +207,13 @@ Daemon crash = all detached sessions lost (Phase 3 does not recover). Must `open
 | Credential error says "no interactive password prompt available" | Environment problem, not user cancellation. Relay the error's fix options (install zenity/kdialog/yad / set `TERMBRIDGE_ASKPASS` / run from a terminal); do NOT retry in a loop |
 | First connection to an `auth=password` host | `open_session` directly — user is prompted for password; do NOT `bootstrap_host` unless the user explicitly asks to switch to key auth |
 | `open_session` on an `auth=password` host | expect a user password prompt (out-of-band); do not assume immediate return |
-| Subsequent connections | `open_session` (key auth, no password) |
+| Subsequent connections | `open_session` (key auth, no password); `list_sessions` to inspect active local sessions |
 | Plain command (ls, cat, grep) | `send_input` + marker + `read_output(wait_for)` |
 | Need full command output | record cursor → send → wait_for → `read_output(since_cursor)` |
 | Need clean text output (no ANSI) | `read_output(..., strip_ansi=true)` — removes CSI/OSC/DCS sequences |
 | Long-running command (build) | do NOT retry on timeout; `since_cursor` poll |
-| Watch output (tail -f) | `send_input` + `read_output(tail_lines)` periodically; `ctrl_c` to stop |
-| vim / top / htop | no marker; use app exit keys (`:q`, `q`) or `ctrl_c` |
+| Watch output (tail -f) | `send_input` + `read_output(tail_lines)` periodically; `ctrl+c` to stop |
+| vim / top / htop | no marker; use app exit keys (`:q`, `q`) or `ctrl+c` |
 | `sudo -n` (non-interactive) | Auto-passthrough: `sudo -n ls`, `sudo -n du`, `sudo -n stat` etc. execute without confirmation. Must be `sudo -n` at line start, no shell chaining (`;` `&&` `|` etc.) |
 | sudo (interactive, no `-n`) | Triggers `POLICY_NEEDS_CONFIRM`. Do NOT send password via `send_input`. Options: (1) use `sudo -n` if NOPASSWD; (2) ask user to run `termbridge session approve <session_id>` for unrestricted session; (3) execute manually in target terminal |
 | SSH disconnect mid-command | state UNKNOWN → `reconnect_session` + idempotency check |

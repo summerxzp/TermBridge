@@ -128,6 +128,31 @@ impl Timeline {
 
     fn push(&self, event: TimelineEvent) {
         let mut events = self.events.lock();
+        // 合并连续的相邻 Output 事件（500ms 内），避免大段流式输出刷爆 1000 条时间线
+        // 挤掉命令与状态变更历史（O4）
+        if let TimelineEvent::Output {
+            timestamp: new_ts,
+            cursor_start: new_start,
+            cursor_end: new_end,
+            bytes: new_bytes,
+            ..
+        } = &event
+        {
+            if let Some(TimelineEvent::Output {
+                timestamp: last_ts,
+                cursor_end: last_end,
+                bytes: last_bytes,
+                ..
+            }) = events.back_mut()
+            {
+                if *last_end == *new_start && new_ts.saturating_sub(*last_ts) <= 500 {
+                    *last_ts = *new_ts;
+                    *last_end = *new_end;
+                    *last_bytes = last_bytes.saturating_add(*new_bytes);
+                    return;
+                }
+            }
+        }
         if events.len() >= self.max_events {
             events.pop_front(); // 环形淘汰最旧（O(1)，修复 P3-3）
         }
@@ -148,12 +173,17 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// UTF-8 lossy 截断，超长加 "..." 后缀
+/// UTF-8 安全截断（对齐字符边界不切碎多字节字符），超长加 "..." 后缀
 fn truncate_utf8(bytes: &[u8], max_len: usize) -> String {
     if bytes.len() <= max_len {
         return String::from_utf8_lossy(bytes).into_owned();
     }
-    let mut truncated = String::from_utf8_lossy(&bytes[..max_len]).into_owned();
+    let mut end = max_len;
+    // 回退最多 3 字节避免切在多字节 UTF-8 字符中间
+    while end > 0 && (bytes[end] & 0xC0) == 0x80 && max_len - end < 4 {
+        end -= 1;
+    }
+    let mut truncated = String::from_utf8_lossy(&bytes[..end]).into_owned();
     truncated.push_str("...");
     truncated
 }

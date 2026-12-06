@@ -82,38 +82,84 @@ impl Pty {
         set_cloexec(master_fd);
         set_cloexec(slave_fd);
 
-        // —— fork 前预构造全部 CString / argv 指针数组 ——
+        // —— fork 前预构造全部 CString / argv / envp 指针数组 ——
         // fork 与 exec 之间只允许 async-signal-safe 函数；CString::new / Vec 分配都可能
         // 触发 malloc，若其他线程恰持 malloc arena 锁，子进程会死锁在 exec 之前。
-        let shell_c = CString::new(shell)
-            .with_context(|| format!("shell 路径含 NUL 字节: {:?}", shell))?;
+        let shell_c = match CString::new(shell) {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe {
+                    libc::close(master_fd);
+                    libc::close(slave_fd);
+                }
+                return Err(e).with_context(|| format!("shell 路径含 NUL 字节: {:?}", shell));
+            }
+        };
         // 预构建 execvp 参数指针数组（含 null 结尾），子进程内不再分配。
-        // 直接用 libc::execvp：nix 0.29 的 execvp 内部仍会 Vec 分配（to_exec_array）。
+        // 直接用 libc::execvp / execvpe：nix 0.29 的 execvp 内部仍会 Vec 分配（to_exec_array）。
         let exec_argv: Vec<*const libc::c_char> = vec![shell_c.as_ptr(), std::ptr::null()];
+        // 若父进程缺少 TERM（如非 PTY 的 ssh exec 启动 daemon），在 fork 前构造含
+        // TERM=xterm-256color 的 envp，保证持久会话内 TUI/颜色/终端能力正常。
+        let custom_env: Option<(Vec<CString>, Vec<*const libc::c_char>)> =
+            if std::env::var_os("TERM").is_none() {
+                let mut entries: Vec<CString> = std::env::vars()
+                    .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
+                    .collect();
+                entries.push(CString::new("TERM=xterm-256color").expect("static TERM valid"));
+                let mut ptrs: Vec<*const libc::c_char> =
+                    entries.iter().map(|s| s.as_ptr()).collect();
+                ptrs.push(std::ptr::null());
+                Some((entries, ptrs))
+            } else {
+                None
+            };
         // cwd 非法（含 NUL）时保持旧行为：跳过 chdir
         let cwd_c = cwd.and_then(|d| CString::new(d).ok());
 
         // fork 子进程执行 shell
         // SAFETY: fork 后子进程仅调用 async-signal-safe 的 libc 函数
-        // （close/dup2/setsid/chdir/execvp/_exit）。所有 CString / argv 指针数组已在
-        // fork 前构造完毕，子进程内无任何 Rust 分配 / Drop / 锁操作。
-        let fork_result = unsafe { fork() }.context("fork 失败")?;
+        // （close/setsid/ioctl/dup2/signal/chdir/execvp/execvpe/_exit）。所有 CString / argv / envp
+        // 指针数组已在 fork 前构造完毕，子进程内无任何 Rust 分配 / Drop / 锁操作。
+        let fork_result = match unsafe { fork() } {
+            Ok(r) => r,
+            Err(e) => {
+                unsafe {
+                    libc::close(master_fd);
+                    libc::close(slave_fd);
+                }
+                return Err(e).context("fork 失败");
+            }
+        };
 
         match fork_result {
             ForkResult::Child => {
                 // —— 子进程 —— 仅 async-signal-safe libc 调用
                 unsafe {
                     libc::close(master_fd); // 子进程不需要 master（且已带 CLOEXEC，exec 时亦会关闭）
+                    // 1. 先建新会话，再通过 TIOCSCTTY 把 slave 设为控制终端（Linux 必须顺序）：
+                    //    否则持久 shell 无 controlling terminal，job control / Ctrl+C / SIGWINCH / /dev/tty 全部失效。
+                    let _ = libc::setsid();
+                    let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0);
                     libc::dup2(slave_fd, 0); // dup2 清除副本的 CLOEXEC → 0/1/2 在 exec 后存活
                     libc::dup2(slave_fd, 1);
                     libc::dup2(slave_fd, 2);
-                    libc::close(slave_fd); // 关闭原 slave（0/1/2 是副本）
-                    let _ = libc::setsid();
+                    if slave_fd > 2 {
+                        libc::close(slave_fd); // 关闭原 slave（0/1/2 是副本）
+                    }
+                    // 恢复常见交互信号默认行为（避免继承 daemon 的忽略策略）
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                    libc::signal(libc::SIGTSTP, libc::SIG_DFL);
+                    libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                     if let Some(ref dir) = cwd_c {
                         let _ = libc::chdir(dir.as_ptr());
                     }
-                    libc::execvp(shell_c.as_ptr(), exec_argv.as_ptr());
-                    // execvp 成功不返回；失败则 _exit（async-signal-safe；exit 不是）
+                    if let Some((_, ref env_ptrs)) = custom_env {
+                        libc::execvpe(shell_c.as_ptr(), exec_argv.as_ptr(), env_ptrs.as_ptr());
+                    } else {
+                        libc::execvp(shell_c.as_ptr(), exec_argv.as_ptr());
+                    }
+                    // exec 成功不返回；失败则 _exit（async-signal-safe；exit 不是）
                     libc::_exit(127);
                 }
             }
@@ -305,15 +351,12 @@ pub struct PtyWriter {
 }
 
 impl PtyWriter {
-    /// 创建 writer：dup 一份 master fd 交给写线程独占使用
+    /// 创建 writer：原子 dup 一份带 CLOEXEC 的 master fd 交给写线程独占使用
     pub fn new(master_fd: RawFd) -> io::Result<Self> {
-        let fd = unsafe { libc::dup(master_fd) };
+        let fd = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        // dup 不继承 CLOEXEC（fd 描述符标志 per-fd），必须显式设置，
-        // 否则该副本会泄漏给后续 fork 出的 shell 子进程
-        set_cloexec(fd);
         let inner = Arc::new(WriterShared {
             queue: Mutex::new(WriterQueue {
                 chunks: VecDeque::new(),
@@ -323,10 +366,16 @@ impl PtyWriter {
             cv: Condvar::new(),
         });
         let thread_inner = Arc::clone(&inner);
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("pty-writer".to_string())
             .spawn(move || writer_loop(fd, thread_inner))
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe { libc::close(fd) };
+                return Err(io::Error::new(io::ErrorKind::Other, e));
+            }
+        };
         Ok(Self {
             inner,
             handle: Some(handle),
@@ -766,6 +815,44 @@ mod tests {
         assert!(start.elapsed() >= SEND_WAIT, "应等待到超时");
 
         // 先杀子进程（解除写线程阻塞）再 drop writer，join 应快速返回
+        pty.kill_child();
+        drop(writer);
+    }
+
+    /// 回归测试：子进程必须通过 TIOCSCTTY 获得控制终端（/dev/tty 可打开）
+    #[test]
+    fn spawned_child_has_controlling_tty() {
+        let pty = Pty::spawn("/bin/sh", None, PtySize { rows: 24, cols: 80 }).expect("spawn sh");
+        let writer = PtyWriter::new(pty.master_fd()).expect("writer");
+        writer
+            .send(b"if [ -r /dev/tty ]; then echo HAS_CTTY; else echo NO_CTTY; fi; exit\n")
+            .expect("send");
+
+        let mut buf = [0u8; 4096];
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let n = unsafe {
+                libc::read(
+                    pty.master_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n > 0 {
+                out.extend_from_slice(&buf[..n as usize]);
+                if out.windows(8).any(|w| w == b"HAS_CTTY") {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let s = String::from_utf8_lossy(&out);
+        assert!(
+            s.contains("HAS_CTTY"),
+            "child should have a controlling terminal (/dev/tty): {s}"
+        );
         pty.kill_child();
         drop(writer);
     }

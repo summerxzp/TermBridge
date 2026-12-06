@@ -58,8 +58,17 @@ impl RpcServer {
         if socket_path.exists() {
             std::fs::remove_file(&socket_path).ok();
         }
-        let listener = UnixListener::bind(&socket_path)
-            .with_context(|| format!("bind socket 失败: {:?}", socket_path))?;
+        // 收紧父目录权限（0700）+ bind 期间 umask(0o177) 消除 0755 抢连竞态窗口
+        if let Some(parent) = socket_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        let listener = {
+            let prev_umask = unsafe { libc::umask(0o177) };
+            let res = UnixListener::bind(&socket_path);
+            unsafe { libc::umask(prev_umask) };
+            res.with_context(|| format!("bind socket 失败: {:?}", socket_path))?
+        };
         // 权限 0600：仅当前 Linux 用户可连（ADR-0004 §3 阶段 2）
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         info!(?socket_path, daemon_id = %self.daemon_id, "daemon 监听中");
@@ -67,19 +76,47 @@ impl RpcServer {
         let session_mgr = self.session_mgr.clone();
         let daemon_id = self.daemon_id.clone();
 
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("注册 SIGTERM 监听失败")?;
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .context("注册 SIGINT 监听失败")?;
+
         loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let mgr = session_mgr.clone();
-                    let did = daemon_id.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = handle_connection(stream, mgr, did).await {
-                            warn!("连接处理错误: {}", e);
-                        }
-                    });
+            tokio::select! {
+                _ = sigterm.recv() => {
+                    info!("收到 SIGTERM，清理 session 与 socket 后退出");
+                    session_mgr.shutdown();
+                    let _ = std::fs::remove_file(&socket_path);
+                    return Ok(());
                 }
-                Err(e) => {
-                    warn!("accept 失败: {}", e);
+                _ = sigint.recv() => {
+                    info!("收到 SIGINT，清理 session 与 socket 后退出");
+                    session_mgr.shutdown();
+                    let _ = std::fs::remove_file(&socket_path);
+                    return Ok(());
+                }
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        // SO_PEERCRED 校验同 UID，防御多用户主机上的越权连接
+                        if let Ok(cred) = stream.peer_cred() {
+                            let my_uid = unsafe { libc::geteuid() };
+                            if cred.uid() != my_uid {
+                                warn!(peer_uid = cred.uid(), my_uid, "拒绝异用户连接");
+                                continue;
+                            }
+                        }
+                        let mgr = session_mgr.clone();
+                        let did = daemon_id.clone();
+                        let sock_for_shutdown = socket_path.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_connection(stream, mgr, did, Some(sock_for_shutdown)).await {
+                                warn!("连接处理错误: {}", e);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!("accept 失败: {}", e);
+                    }
                 }
             }
         }
@@ -95,6 +132,7 @@ async fn handle_connection(
     stream: UnixStream,
     session_mgr: Arc<SessionManager>,
     daemon_id: String,
+    socket_path: Option<PathBuf>,
 ) -> Result<()> {
     let (read_half, write_half) = stream.into_split();
     let write_half = Arc::new(Mutex::new(write_half));
@@ -144,9 +182,9 @@ async fn handle_connection(
     }
 
     // —— 阶段 2：请求循环 ——
-    // 本连接 attach 的 session 列表：连接退出时逐个复位为 Detached（仅状态，
-    // PTY 进程继续运行），保证重连后 session.attach 不再永久 INVALID_STATE
-    let mut attached_sessions: Vec<String> = Vec::new();
+    // 本连接 attach 的 (session_id, epoch) 列表：连接退出时仅对 epoch 仍匹配的
+    // session 复位为 Detached（防止误拆已被其他连接接管的 session）
+    let mut attached_sessions: Vec<(String, u64)> = Vec::new();
     loop {
         let value = match read_msg(&mut read_half).await {
             Ok(v) => v,
@@ -183,18 +221,24 @@ async fn handle_connection(
                 event_pump(wh, mgr, session, session_id, epoch, cursor_end).await;
             });
         }
-        // daemon.shutdown：写完响应后退出进程
+        // daemon.shutdown：写完响应后清理 socket 并退出进程
         if req.method == "daemon.shutdown" {
             session_mgr.shutdown();
+            if let Some(ref sp) = socket_path {
+                let _ = std::fs::remove_file(sp);
+            }
             info!("daemon.shutdown 收到，退出进程");
             std::process::exit(0);
         }
     }
     // —— 阶段 3：连接退出清理 ——
-    // 本连接仍 Attached 的 session 复位为 Detached（PTY 及其进程继续运行，仅重置
-    // attach 状态）；已 Lost / 已 Detached 的 session detach 报错，忽略即可。
-    for session_id in &attached_sessions {
-        let _ = session_mgr.detach(session_id);
+    // 仅当 session 当前仍处于本连接 attach 时的 epoch，才复位为 Detached
+    for (session_id, epoch) in &attached_sessions {
+        if let Some(sess) = session_mgr.get_session(session_id) {
+            if sess.pump_epoch() == *epoch {
+                let _ = session_mgr.detach(session_id);
+            }
+        }
     }
     Ok(())
 }
@@ -216,7 +260,7 @@ struct PumpAction {
 async fn dispatch(
     req: &Request,
     mgr: &SessionManager,
-    attached: &mut Vec<String>,
+    attached: &mut Vec<(String, u64)>,
 ) -> (Response, Option<PumpAction>) {
     let id = req.id;
     match req.method.as_str() {
@@ -228,9 +272,10 @@ async fn dispatch(
             let (Some(shell), Some(pty_size)) = (shell, pty_size) else {
                 return (err_response(id, "INVALID_ARGUMENT", "缺少 shell 或 pty_size"), None);
             };
+            let resolved_shell = resolve_shell(shell);
             let rows = pty_size.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
             let cols = pty_size.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
-            match mgr.create(shell, cwd, PtySize { rows, cols }, name.map(|s| s.to_string())) {
+            match mgr.create(&resolved_shell, cwd, PtySize { rows, cols }, name.map(|s| s.to_string())) {
                 Ok(session_id) => (
                     ok_response(
                         id,
@@ -255,7 +300,7 @@ async fn dispatch(
                     // attach 已递增 pump 代际，取当前值作为本 pump 的代际标记
                     let epoch = session.pump_epoch();
                     // 记录到本连接的 attach 列表：连接退出时复位为 Detached
-                    attached.push(session_id.to_string());
+                    attached.push((session_id.to_string(), epoch));
                     let data_b64 = general_purpose::STANDARD.encode(&r.data);
                     let result = serde_json::json!({
                         "cursor_start": r.cursor_start,
@@ -283,7 +328,7 @@ async fn dispatch(
             };
             match mgr.detach(session_id) {
                 Ok(()) => {
-                    attached.retain(|s| s != session_id);
+                    attached.retain(|(s, _)| s != session_id);
                     (ok_response(id, serde_json::json!({})), None)
                 }
                 Err(e) => (session_err_to_response(id, e), None),
@@ -316,14 +361,14 @@ async fn dispatch(
             let (Some(session_id), Some(control)) = (session_id, control) else {
                 return (err_response(id, "INVALID_ARGUMENT", "缺少 session_id 或 control"), None);
             };
-            // 解析 control 字符串
+            // 解析 control 字符串（同时兼容 daemon_proto snake_case "ctrl_c" 与旧 "ctrl+c"）
             let ctrl = match control {
-                "ctrl+c" => Some(crate::protocol::ControlKey::CtrlC),
-                "ctrl+d" => Some(crate::protocol::ControlKey::CtrlD),
-                "ctrl+z" => Some(crate::protocol::ControlKey::CtrlZ),
+                "ctrl+c" | "ctrl_c" => Some(crate::protocol::ControlKey::CtrlC),
+                "ctrl+d" | "ctrl_d" => Some(crate::protocol::ControlKey::CtrlD),
+                "ctrl+z" | "ctrl_z" => Some(crate::protocol::ControlKey::CtrlZ),
                 "tab" => Some(crate::protocol::ControlKey::Tab),
                 "enter" => Some(crate::protocol::ControlKey::Enter),
-                "escape" => Some(crate::protocol::ControlKey::Escape),
+                "escape" | "esc" => Some(crate::protocol::ControlKey::Escape),
                 _ => None,
             };
             let Some(ctrl) = ctrl else {
@@ -373,7 +418,7 @@ async fn dispatch(
             };
             match mgr.close(session_id) {
                 Ok(()) => {
-                    attached.retain(|s| s != session_id);
+                    attached.retain(|(s, _)| s != session_id);
                     (ok_response(id, serde_json::json!({})), None)
                 }
                 Err(e) => (session_err_to_response(id, e), None),
@@ -486,6 +531,29 @@ async fn event_pump(
     }
 }
 
+/// 解析 session.create 请求的 shell：支持 "auto"/空串或回退到存在的可执行 shell
+/// （优先 $SHELL → /bin/bash → /bin/sh），避免 Alpine/NixOS 等无 /bin/bash 主机失败。
+fn resolve_shell(requested: &str) -> String {
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() && trimmed != "auto" {
+        if !trimmed.starts_with('/') || std::path::Path::new(trimmed).is_file() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(env_shell) = std::env::var("SHELL") {
+        let s = env_shell.trim();
+        if !s.is_empty() && std::path::Path::new(s).is_file() {
+            return s.to_string();
+        }
+    }
+    for candidate in ["/bin/bash", "/usr/bin/bash", "/bin/sh"] {
+        if std::path::Path::new(candidate).is_file() {
+            return candidate.to_string();
+        }
+    }
+    "/bin/sh".to_string()
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // daemon_id 生成
 // ───────────────────────────────────────────────────────────────────────────
@@ -520,7 +588,7 @@ mod tests {
         mgr: Arc<SessionManager>,
     ) -> (UnixStream, tokio::task::JoinHandle<anyhow::Result<()>>) {
         let (client, server) = UnixStream::pair().expect("unix pair");
-        let handle = tokio::spawn(handle_connection(server, mgr, "daed_test".to_string()));
+        let handle = tokio::spawn(handle_connection(server, mgr, "daed_test".to_string(), None));
         let mut client = client;
         let hello = Request {
             id: 1,
@@ -669,5 +737,41 @@ mod tests {
 
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
+    /// P0-3：daemon_proto::ControlKey 以 snake_case（ctrl_c/ctrl_d/ctrl_z）序列化，
+    /// rpc 必须同时兼容 snake_case 与 ctrl+c 形式
+    #[tokio::test]
+    async fn send_control_accepts_snake_case_and_plus_syntax() {
+        let mgr = Arc::new(SessionManager::new());
+        let sid = mgr
+            .create("/bin/cat", None, PtySize { rows: 24, cols: 80 }, None)
+            .expect("create");
+        let (mut client, handle) = connect_and_hello(mgr.clone()).await;
+
+        for (idx, ctrl) in ["ctrl_c", "ctrl+c", "ctrl_d", "ctrl+d", "ctrl_z", "ctrl+z", "tab", "enter", "escape"]
+            .into_iter()
+            .enumerate()
+        {
+            let req = Request {
+                id: 10 + idx as u64,
+                method: "session.send_control".to_string(),
+                params: serde_json::json!({ "session_id": sid, "control": ctrl }),
+            };
+            write_msg(&mut client, &req).await.expect("write send_control");
+            let resp = read_msg(&mut client).await.expect("read send_control resp");
+            // cat 可能在 ctrl_d 后已退出（SESSION_NOT_FOUND / LOST），但绝不能报 INVALID_ARGUMENT
+            if resp["ok"] != true {
+                let code = resp["error"]["code"].as_str().unwrap_or("");
+                assert_ne!(
+                    code, "INVALID_ARGUMENT",
+                    "control '{ctrl}' 被误拒为 INVALID_ARGUMENT: {resp}"
+                );
+            }
+        }
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        mgr.close(&sid).ok();
     }
 }

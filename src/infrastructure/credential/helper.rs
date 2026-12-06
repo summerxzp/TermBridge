@@ -131,10 +131,12 @@ impl CredentialProvider for HelperCredentialProvider {
         tracing::debug!("credential helper: password requested");
 
         // 2. spawn helper process（stdin piped, stdout piped, stderr null）
+        //    kill_on_drop(true)：future 被取消时防 helper 孤儿泄漏
         let mut child = Command::new(&self.helper_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| CredentialError::HelperFailed(format!("spawn helper: {e}")))?;
 
@@ -184,16 +186,24 @@ impl CredentialProvider for HelperCredentialProvider {
             },
         };
         if n_read == 0 {
+            let _ = timeout(KILL_GRACE, child.wait()).await;
             return Err(CredentialError::HelperFailed(
                 "helper exited without response".into(),
             ));
         }
 
-        // 5. 等待 helper 进程退出（best-effort，不阻塞过久）
-        let _ = child.wait().await;
+        // 5. 等待 helper 进程退出（有界等待，超时强杀防挂起）
+        if timeout(KILL_GRACE, child.wait()).await.is_err() {
+            kill_helper(&mut child).await;
+        }
 
-        // 6. 解析响应
-        let response: HelperResponse = serde_json::from_str(line.trim())
+        // 6. 解析响应并立即清零含明文密码的 JSON 缓冲（ADR-0009）
+        let parsed: Result<HelperResponse, _> = serde_json::from_str(line.trim());
+        {
+            use zeroize::Zeroize;
+            line.zeroize();
+        }
+        let response = parsed
             .map_err(|e| CredentialError::HelperFailed(format!("parse helper response: {e}")))?;
 
         match response {
@@ -248,9 +258,31 @@ fn prompt_timeout() -> Option<Duration> {
     }
 }
 
-/// 超时杀 helper：SIGTERM → 宽限 → SIGKILL。
+/// 超时杀 helper：Unix 先发 SIGTERM（让 signal_guard 恢复 termios / 清理子弹窗）
+/// → 宽限 2s → SIGKILL；Windows 直接 TerminateProcess。
+///
+/// 注意：`tokio::process::Child::start_kill()` 在 Unix 上发的是 SIGKILL，
+/// 会绕过 signal_guard，因此必须显式调 `kill(pid, SIGTERM)`。
 async fn kill_helper(child: &mut tokio::process::Child) {
-    let _ = child.start_kill(); // SIGTERM (Unix) / TerminateProcess (Windows)
+    #[cfg(unix)]
+    {
+        extern "C" {
+            #[link_name = "kill"]
+            fn libc_kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGTERM: i32 = 15;
+        if let Some(pid) = child.id() {
+            if pid > 0 && pid <= i32::MAX as u32 {
+                unsafe {
+                    libc_kill(pid as i32, SIGTERM);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.start_kill();
+    }
     match tokio::time::timeout(KILL_GRACE, child.wait()).await {
         Ok(_) => {} // SIGTERM 生效，helper 已清理退出
         Err(_) => {
@@ -265,36 +297,49 @@ async fn kill_helper(child: &mut tokio::process::Child) {
 
 /// 解析 helper 可执行文件路径。
 ///
-/// 1. 环境变量 `TERMBRIDGE_AUTH_HELPER`
-/// 2. 当前可执行文件同目录（`termbridge-auth-helper.exe` / `termbridge-auth-helper`）
+/// 1. 环境变量 `TERMBRIDGE_AUTH_HELPER`（忽略空/纯空白）
+/// 2. 当前可执行文件同目录（`current_exe` 及其 canonicalize 目标父目录，兼容符号链接安装）
 /// 3. 都找不到 → `Err(HelperFailed)`
 fn resolve_helper_path() -> Result<PathBuf, CredentialError> {
-    // 1. 环境变量
+    // 1. 环境变量（忽略空串）
     if let Ok(path) = std::env::var("TERMBRIDGE_AUTH_HELPER") {
-        return Ok(PathBuf::from(path));
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
     }
 
-    // 2. 当前可执行文件同目录
+    // 2. 当前可执行文件同目录（先查原路径，再查 canonicalize 后的真实目录）
     let exe = std::env::current_exe()
         .map_err(|e| CredentialError::HelperFailed(format!("resolve current_exe: {e}")))?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| CredentialError::HelperFailed("current_exe has no parent dir".into()))?;
-
     let helper_name = if cfg!(windows) {
         "termbridge-auth-helper.exe"
     } else {
         "termbridge-auth-helper"
     };
 
-    let helper_path = dir.join(helper_name);
-    if helper_path.is_file() {
-        return Ok(helper_path);
+    if let Some(dir) = exe.parent() {
+        let candidate = dir.join(helper_name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&exe) {
+        if let Some(dir) = canon.parent() {
+            let candidate = dir.join(helper_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
     }
 
+    let expected = exe
+        .parent()
+        .map(|d| d.join(helper_name))
+        .unwrap_or_else(|| PathBuf::from(helper_name));
     Err(CredentialError::HelperFailed(format!(
         "credential helper not found: {}",
-        helper_path.display()
+        expected.display()
     )))
 }
 

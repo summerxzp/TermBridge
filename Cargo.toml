@@ -4,10 +4,12 @@ members = ["agentd", "cli", "crates/termbridge-auth-helper", "gui/src-tauri"]
 
 [workspace.package]
 version = "0.3.4"
+license = "MIT"
 
 [package]
 name = "termbridge"
 version.workspace = true
+license.workspace = true
 edition = "2021"
 publish = false
 
@@ -83,7 +85,8 @@ dirs = "6"
 toml = "0.8"
 
 # 更新检查（借鉴 chrome-devtools-mcp）：轻量 HTTP 客户端查询 GitHub Releases 最新版
-ureq = "2"
+# proxy-from-env：遵循 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY（零额外依赖）
+ureq = { version = "2", features = ["proxy-from-env"] }
 
 # ADR-0018：Control IPC 认证 token 生成（CSPRNG；依赖树中已有 rand 0.10，
 # 直接复用同一版本，不引入新的 major）

@@ -95,6 +95,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test --target x86_64-unknown-linux-musl -p termbridge-auth-helper
 
+      - name: Test main lib on musl (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo test --lib --target x86_64-unknown-linux-musl -p termbridge
+
       - name: Check GUI (Tauri)
         run: cargo check -p termbridge-gui
 

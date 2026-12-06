@@ -60,15 +60,25 @@ pub fn prompt(prompt_text: &str) -> Result<String, TtyError> {
             loop {
                 match tty.read(&mut buf) {
                     Ok(0) => break, // EOF
-                    Ok(_) => {
-                        if buf[0] == b'\n' || buf[0] == b'\r' {
-                            break;
-                        }
-                        if buf[0] == 0x03 {
-                            // Ctrl+C
+                    Ok(_) => match buf[0] {
+                        b'\n' | b'\r' => break,
+                        0x03 | 0x04 => {
+                            // Ctrl+C / Ctrl+D：取消输入
                             return Err(TtyError::Cancelled);
                         }
-                        bytes.push(buf[0]);
+                        0x7f | 0x08 => {
+                            // Backspace / DEL：删除上一个字节（避免写入密码）
+                            bytes.pop();
+                        }
+                        0x15 => {
+                            // Ctrl+U：清空当前行
+                            bytes.clear();
+                        }
+                        b => bytes.push(b),
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        // SIGWINCH 等信号中断 read：重试而非提交截断密码
+                        continue;
                     }
                     Err(_) => break,
                 }
@@ -83,10 +93,19 @@ pub fn prompt(prompt_text: &str) -> Result<String, TtyError> {
     let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) };
     let _ = tty.write_all(b"\n");
 
-    read_result?;
-    if bytes.is_empty() {
-        Err(TtyError::Cancelled)
+    let out = if read_result.is_ok() {
+        if bytes.is_empty() {
+            Err(TtyError::Cancelled)
+        } else {
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
     } else {
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Err(read_result.unwrap_err())
+    };
+    // 清零原始字节缓冲，防止密码残留在堆内存中
+    for b in &mut bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
     }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    out
 }

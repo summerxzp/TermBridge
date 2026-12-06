@@ -54,17 +54,9 @@ impl InstanceRegistry {
         let instance_id = generate_instance_id();
         let file_path = instance_file_path(&instance_id);
 
-        // 确保父目录存在
+        // 确保父目录存在并安全（Unix：0700 + 校验归属当前 euid 且非 symlink，防多用户劫持/DoS）
         if let Some(parent) = file_path.parent() {
-            #[cfg(unix)]
-            let created_by_us = !parent.exists();
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            if created_by_us {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
+            ensure_secure_control_dir(parent)?;
         }
 
         let info = InstanceInfo {
@@ -78,17 +70,8 @@ impl InstanceRegistry {
 
         let json = serde_json::to_string_pretty(&info)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(&file_path, json)?;
-
-        // discovery 文件含 pid/endpoint/token，收紧为 0600（Unix；Windows noop）
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &file_path,
-                std::fs::Permissions::from_mode(0o600),
-            );
-        }
+        // 原子以 0600 权限创建 discovery 文件，消除先 0644 写再 chmod 的 token 泄露窗口（P0-9）
+        write_private_file(&file_path, json.as_bytes())?;
 
         tracing::info!(
             file = %file_path.display(),
@@ -135,9 +118,12 @@ impl InstanceRegistry {
                     if is_pid_alive(info.pid) {
                         instances.push(info);
                     } else {
-                        // 清理 stale instance 文件
+                        // 清理 stale instance 文件及残留 Unix socket（防 .sock 永久堆积，L2）
                         tracing::debug!(file = %path.display(), pid = info.pid, "cleaning stale instance");
                         let _ = std::fs::remove_file(&path);
+                        if info.transport == "unix_socket" && info.endpoint.starts_with('/') {
+                            let _ = std::fs::remove_file(&info.endpoint);
+                        }
                     }
                 }
             }
@@ -150,45 +136,118 @@ impl Drop for InstanceRegistry {
     fn drop(&mut self) {
         if !self.cleaned_up {
             let _ = std::fs::remove_file(&self.file_path);
+            if self.info.transport == "unix_socket" && self.info.endpoint.starts_with('/') {
+                let _ = std::fs::remove_file(&self.info.endpoint);
+            }
             tracing::debug!(file = %self.file_path.display(), "instance file cleaned up");
         }
     }
 }
 
-/// 生成 6 字符 hex instance ID。
+/// 生成 8 字符随机 hex instance ID（避免同毫秒同 PID 冲突）。
 fn generate_instance_id() -> String {
-    // 用 PID + 时间戳生成简单唯一 ID（不需要密码学安全）
-    let pid = std::process::id();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{:06x}", (pid as u64 ^ ts as u64) & 0xFFFFFF)
+    let suffix: u32 = rand::random();
+    format!("{}-{suffix:08x}", std::process::id())
 }
 
-/// Instance discovery 目录。
-fn instance_dir() -> Option<PathBuf> {
-    // Linux/macOS: $XDG_RUNTIME_DIR/termbridge/，未设置时回退系统临时目录，
-    // 保证 register 与 list_instances 读写一致（XDG_RUNTIME_DIR 常缺省，如 CI）。
-    if cfg!(target_os = "linux") || cfg!(target_os = "macos") {
-        std::env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .map(|d| PathBuf::from(d).join("termbridge"))
-            .or_else(|| Some(std::env::temp_dir().join("termbridge")))
-    } else {
-        // Windows 及其他：用 TEMP
-        std::env::var("TEMP")
-            .ok()
-            .map(|d| PathBuf::from(d).join("termbridge"))
-            .or_else(|| Some(std::env::temp_dir().join("termbridge")))
+/// 统一的 Control IPC / Instance discovery 目录（server.rs 与 instance.rs 共用，P0-9）。
+///
+/// - Linux/macOS：优先非空 `$XDG_RUNTIME_DIR/termbridge`，否则回退
+///   `<temp_dir>/termbridge-<euid>`（按 UID 隔离，消除多用户 `/tmp/termbridge` 冲突/DoS）
+/// - Windows：优先非空 `%TEMP%/termbridge`，否则回退 `<temp_dir>/termbridge`
+pub(crate) fn control_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("termbridge");
+            }
+        }
+        let uid = unsafe { libc_geteuid() };
+        std::env::temp_dir().join(format!("termbridge-{uid}"))
     }
+    #[cfg(not(unix))]
+    {
+        if let Ok(tmp) = std::env::var("TEMP") {
+            let trimmed = tmp.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("termbridge");
+            }
+        }
+        std::env::temp_dir().join("termbridge")
+    }
+}
+
+/// 确保控制目录存在且安全（Unix：0700 创建 + 校验归属当前 euid 且非 symlink）。
+pub(crate) fn ensure_secure_control_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if !dir.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir)?;
+        }
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("control dir '{}' is not a real directory", dir.display()),
+            ));
+        }
+        let my_uid = unsafe { libc_geteuid() };
+        if meta.uid() != my_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "control dir '{}' owned by uid {}, expected {}",
+                    dir.display(),
+                    meta.uid(),
+                    my_uid
+                ),
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// 原子以 0600 权限创建并写入私密文件（Unix 用 OpenOptions::mode(0o600)，无 0644 窗口）。
+fn write_private_file(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(content)?;
+    f.sync_all().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Instance discovery 目录（向后兼容薄包装）。
+fn instance_dir() -> Option<PathBuf> {
+    Some(control_dir())
 }
 
 /// Instance discovery 文件路径。
 fn instance_file_path(instance_id: &str) -> PathBuf {
-    instance_dir()
-        .expect("instance dir always resolvable (temp_dir fallback)")
-        .join(format!("mcp-{instance_id}.json"))
+    control_dir().join(format!("mcp-{instance_id}.json"))
 }
 
 /// 传输类型名称。
@@ -200,30 +259,52 @@ fn transport_name() -> &'static str {
     }
 }
 
-/// 检查 PID 是否还活着（尽力，平台差异）。
+/// 检查 PID 是否还活着（跨平台严格校验，避免误删存活实例或把僵尸/已退进程当存活）。
 fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(target_os = "windows")]
     {
-        // Windows: 尝试 OpenProcess，失败则认为已死
-        use std::ffi::c_void;
-        extern "system" {
-            fn OpenProcess(access: u32, inherit: bool, pid: u32) -> *mut c_void;
-            fn CloseHandle(h: *mut c_void) -> i32;
-        }
-        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: i32 = 5;
         unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
-                return false;
+                // 权限不足（如提权 MCP Server）不能误判已死并删其 discovery 文件
+                return std::io::Error::last_os_error().raw_os_error()
+                    == Some(ERROR_ACCESS_DENIED);
             }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut exit_code);
             CloseHandle(h);
-            true
+            ok != 0 && exit_code == STILL_ACTIVE
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        // Unix: kill(pid, 0) 返回 0 表示进程存在
-        unsafe { libc_kill(pid as i32, 0) == 0 }
+        if pid > i32::MAX as u32 {
+            return false;
+        }
+        let ret = unsafe { libc_kill(pid as i32, 0) };
+        if ret == 0 {
+            // Linux 上进一步过滤 zombie（Z）进程
+            #[cfg(target_os = "linux")]
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if let Some(rparen) = stat.rfind(')') {
+                    if stat[rparen + 1..].trim_start().starts_with('Z') {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        // EPERM（1）：进程存活但无权发信号（例如提权进程），绝不能删其 discovery 文件
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
     }
 }
 
@@ -235,11 +316,13 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-// Unix 的 kill syscall（避免引入 libc crate 依赖）
+// Unix syscall（避免主 crate 引入 libc 依赖）
 #[cfg(not(target_os = "windows"))]
 extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
+    #[link_name = "geteuid"]
+    fn libc_geteuid() -> u32;
 }
 
 #[cfg(test)]

@@ -51,10 +51,12 @@ const _: () = assert!(std::mem::size_of::<libc::termios>() <= TERMIOS_BUF);
 
 extern "C" fn handle_signal(sig: libc::c_int) {
     unsafe {
-        // 1. 清理 prompt 子进程（防孤儿对话框）
+        // 1. 清理 prompt 子进程组（防孤儿对话框及 askpass 包装脚本留下的孙进程）
         let pid = CHILD_PID.load(Ordering::SeqCst);
         if pid > 0 {
-            libc::kill(pid, libc::SIGTERM);
+            if libc::kill(-pid, libc::SIGTERM) != 0 {
+                libc::kill(pid, libc::SIGTERM);
+            }
         }
         // 2. 恢复 termios（TTY prompt 进行中时终端停在无回显模式）
         if TTY_READY.load(Ordering::Acquire) {

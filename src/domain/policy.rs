@@ -118,8 +118,9 @@ impl Decision {
 ///
 /// 控制用户对当前 Session 的命令执行授权边界：
 /// - `Standard`：默认，PolicyManager 正常执行 blocklist/confirm 检查
-/// - `Unrestricted`：用户经 Control IPC 明确授权后，跳过 command-level policy
-///   （仅跳过 PolicyManager 的 blocklist+confirm，不绕过 SSH/credential/path safety）
+/// - `Unrestricted`：用户经 Control IPC 明确授权后，仅跳过 confirm 类 guardrail
+///   （sudo / `rm -rf /tmp` 等），hard-deny / blocklist（`rm -rf /`、`mkfs` 等）以及
+///   SSH / credential / path safety 始终生效
 ///
 /// 作用域：session-scoped，不持久化，Session 关闭即重置。
 /// 激活途径：仅通过 Local Control IPC（ADR-0018），Agent 不可自行批准提升。

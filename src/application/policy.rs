@@ -35,28 +35,22 @@ static CONFIRM_RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
 fn blocklist() -> &'static [(&'static str, Regex)] {
     BLOCKLIST_RES.get_or_init(|| {
         vec![
-            // rm -rf / —— 递归删根（覆盖 -rf / -fr / -rvf 等组合，目标为根 /）
-            // 匹配 / 后跟空白或行尾，避免误杀 /home 等
+            // rm -rf / —— 递归删根（覆盖 -rf / -fr / -r -f / --recursive --force / --no-preserve-root / /*）
             (
                 "rm -rf / (递归删根)",
-                Regex::new(r"rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(\s|$)")
+                Regex::new(r"\brm\s+(?:-[a-zA-Z0-9-]+(?:\s+|$))+/(?:\*|\s|;|&&|\|\||\||$)")
                     .expect("blocklist 正则 rm-rf-root 编译失败"),
             ),
-            (
-                "rm -fr / (递归删根)",
-                Regex::new(r"rm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+/(\s|$)")
-                    .expect("blocklist 正则 rm-fr-root 编译失败"),
-            ),
-            // mkfs —— 格式化文件系统
+            // mkfs —— 格式化文件系统（命令位置）
             (
                 "mkfs (格式化)",
-                Regex::new(r"\bmkfs(\.\w+)?\b")
+                Regex::new(r"(?:^|[;&|(]\s*|\bsudo\s+(?:-\S+\s+)*)(?:/(?:usr/)?s?bin/)?mkfs(?:\.\w+)?\b")
                     .expect("blocklist 正则 mkfs 编译失败"),
             ),
-            // dd if=...of=/dev/... —— 写块设备
+            // dd if=...of=/dev/... —— 写块设备（排除 /dev/null、/dev/stdout、/dev/stderr 等安全伪设备）
             (
                 "dd of=/dev/ (写设备)",
-                Regex::new(r"\bdd\b.*\bof=/dev/")
+                Regex::new(r"\bdd\b[^\n]*\bof=/dev/(?:sd|nvme|hd|vd|xvd|mmcblk|loop|md|dm-|mapper/|disk|ram|nbd|sr)")
                     .expect("blocklist 正则 dd-of-dev 编译失败"),
             ),
             // fork bomb :(){:|:&};: —— 检测函数定义特征 :(){
@@ -65,22 +59,22 @@ fn blocklist() -> &'static [(&'static str, Regex)] {
                 Regex::new(r":\s*\(\s*\)\s*\{")
                     .expect("blocklist 正则 fork-bomb 编译失败"),
             ),
-            // shutdown / reboot / halt / poweroff / init 0 —— 关机重启
+            // shutdown / reboot / halt / poweroff / init 0 —— 锚定在命令位置（避免误杀 `last reboot` / `grep reboot`）
             (
                 "shutdown/reboot/halt/poweroff (关机重启)",
-                Regex::new(r"\b(shutdown|reboot|halt|poweroff|init\s+0)\b")
+                Regex::new(r"(?:^|[;&|(]\s*|\bsudo\s+(?:-\S+\s+)*)(?:/(?:usr/)?s?bin/)?(?:shutdown|reboot|halt|poweroff|init\s+0)\b")
                     .expect("blocklist 正则 shutdown 编译失败"),
             ),
-            // chmod -R 777 / —— 全局权限放开
+            // chmod -R 777 / —— 全局权限放开（覆盖 0777 / 777 / -R 顺序互换 / /*）
             (
                 "chmod -R 777 / (全局权限)",
-                Regex::new(r"chmod\s+-R\s+777\s+/(\s|$)")
+                Regex::new(r"\bchmod\s+(?:(?:-R|--recursive)\s+0?777|0?777\s+(?:-R|--recursive))\s+/(?:\*|\s|;|$)")
                     .expect("blocklist 正则 chmod-777 编译失败"),
             ),
             // > /dev/sdX / /dev/nvme... —— 重定向写块设备
             (
                 "> /dev/ (重定向写设备)",
-                Regex::new(r">\s*/dev/(sd|nvme|hd|vd|xvd|disk)")
+                Regex::new(r">\s*/dev/(sd|nvme|hd|vd|xvd|disk|mmcblk)")
                     .expect("blocklist 正则 redirect-dev 编译失败"),
             ),
             // :(){:|:&};: fork bomb 完整形式 —— 也检测 :|:& 核心片段
@@ -97,16 +91,21 @@ fn blocklist() -> &'static [(&'static str, Regex)] {
 fn confirm_list() -> &'static [(&'static str, Regex)] {
     CONFIRM_RES.get_or_init(|| {
         vec![
-            // rm -rf <非根> —— 递归删除（非根目录，根目录已被 blocklist 拦截）
+            // rm -rf <非根> —— 递归删除（含 -r -f 分离写法 / --recursive）
             (
                 "rm -rf (递归删除)",
-                Regex::new(r"rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+\S")
+                Regex::new(r"\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s+-\S+)*\s+\S")
                     .expect("confirm 正则 rm-rf 编译失败"),
             ),
             (
                 "rm -fr (递归删除)",
-                Regex::new(r"rm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+\S")
+                Regex::new(r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*\s+\S")
                     .expect("confirm 正则 rm-fr 编译失败"),
+            ),
+            (
+                "rm -f -r (递归删除)",
+                Regex::new(r"\brm\s+(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+\S")
+                    .expect("confirm 正则 rm-f-r 编译失败"),
             ),
             // sudo —— 提权
             (
@@ -185,25 +184,24 @@ impl DefaultPolicy {
     fn sudo_non_interactive_passthrough(line: &str) -> bool {
         let trimmed = line.trim();
 
-        // 条件 4：无 shell 复合构造（先查，快速短路）
-        let chain_markers = [";", "&&", "||", "|", "$(", "`", "<(", ">("];
+        // 条件 4：无 shell 复合构造（含后台运行 `&`，先查快速短路）
+        let chain_markers = [";", "&&", "||", "|", "&", "$(", "`", "<(", ">("];
         if chain_markers.iter().any(|m| trimmed.contains(m)) {
             return false;
         }
 
-        // 条件 1+2+3：token 级检查
+        // 条件 1+2+3：token 级检查 + 词边界计数（防 `sudo -n sh -c "sudo ..."` 绕过，C6）
         let mut tokens = trimmed.split_whitespace();
-        // 条件 2：sudo 是行首命令
         if tokens.next() != Some("sudo") {
             return false;
         }
-        // 条件 3：sudo 后紧跟 -n / --non-interactive
         match tokens.next() {
             Some(t) if t == "-n" || t == "--non-interactive" => {}
             _ => return false,
         }
-        // 条件 1：整行 sudo 仅出现一次
-        if tokens.any(|t| t == "sudo") {
+        static SUDO_WORD_RE: OnceLock<Regex> = OnceLock::new();
+        let sudo_re = SUDO_WORD_RE.get_or_init(|| Regex::new(r"\bsudo\b").expect("sudo re"));
+        if sudo_re.find_iter(trimmed).count() != 1 {
             return false;
         }
         true
@@ -214,8 +212,12 @@ impl DefaultPolicy {
     /// 返回：Deny / Confirm / None（未命中任何规则）。
     fn check_line(line: &str) -> Option<Decision> {
         // 1. blocklist 优先：任一命中 → Deny
+        //    注意：rm 根规则需额外确认确实带有递归标志（-r/-R/--recursive），避免误杀 `rm -f /foo`
         for (desc, re) in blocklist() {
             if re.is_match(line) {
+                if desc.starts_with("rm -rf /") && !has_rm_recursive_flag(line) {
+                    continue;
+                }
                 tracing::warn!(
                     rule = %desc,
                     line = %line,
@@ -253,9 +255,13 @@ impl DefaultPolicy {
     /// 优先级与 PolicyManager 一致：Deny 立即短路返回，Confirm 不短路（继续扫描后续行，
     /// 以防后面有 blocklist 命中）。
     fn check_send_input(data: &str) -> Decision {
-        // 按行扫描（含 \r\n / \n）；空行跳过
+        // 归一化输入（C6）：
+        // 1. 模拟 PTY 退格（\x08 / \x7f），堵住 `rX\x7fm -rf /` 绕过；
+        // 2. 折叠 shell 行续接 `\\\r?\n`，堵住 `rm \\\n-rf /` 绕过；
+        // 3. 同时按 `\n` 与独立 `\r`（PTY Enter）分行。
+        let normalized = normalize_pty_command_input(data);
         let mut result = Decision::Allow;
-        for line in data.lines() {
+        for line in normalized.split(['\n', '\r']) {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -274,16 +280,16 @@ impl DefaultPolicy {
     /// 对 SFTP 传输动作检查。
     fn check_sftp_transfer(direction: &crate::domain::provider::TransferDirection, remote: &str) -> Decision {
         use crate::domain::provider::TransferDirection;
-        // upload 到敏感路径（/dev/、/etc/、/boot/、/sys/、/proc/）→ Confirm
-        //
-        // P2-1：匹配必须基于词法规范化后的路径。本检查在 raw 参数上进行
-        // （SFTP channel 尚未打开，realpath 在 PathPolicy 层才发生），不做规范化
-        // 时 `//etc/passwd`、`/tmp/../etc/x`、`~/../etc/x` 都能绕过 Confirm，
-        // 而实际 SFTP 操作会落在真正的敏感路径上。
+        // upload 到敏感路径（/dev、/etc、/boot、/sys、/proc 及其子路径）→ Confirm
+        // 同时匹配目录本身（如 `/etc`）与子路径（`/etc/...`），堵住 upload_dir 到 `/etc` 绕过（C6）
         if matches!(direction, TransferDirection::Upload) {
-            let sensitive = ["/dev/", "/etc/", "/boot/", "/sys/", "/proc/"];
+            let sensitive = ["/dev", "/etc", "/boot", "/sys", "/proc"];
             let normalized = normalize_remote_path_lexical(remote);
-            if sensitive.iter().any(|p| normalized.starts_with(p)) {
+            let trimmed = normalized.trim_end_matches('/');
+            if sensitive
+                .iter()
+                .any(|p| trimmed == *p || trimmed.starts_with(&format!("{p}/")))
+            {
                 return Decision::Confirm;
             }
         }
@@ -310,16 +316,65 @@ impl DefaultPolicy {
 
     /// 对 SFTP chmod 动作检查。
     fn check_sftp_chmod(remote: &str, mode: &str) -> Decision {
-        // chmod 777 系统目录 → Confirm（P2-1：匹配基于词法规范化路径）
-        if mode == "777" || mode.contains("777") {
+        // 敏感系统目录上授予 world-writable（other+w, 0o002）或 setuid/setgid（0o6000）→ Confirm
+        let parsed = u32::from_str_radix(mode.trim().trim_start_matches("0o"), 8).ok();
+        let risky_mode = mode == "777"
+            || mode.contains("777")
+            || parsed.is_some_and(|m| (m & 0o002) != 0 || (m & 0o6000) != 0);
+        if risky_mode {
             let sensitive = ["/etc", "/var", "/usr", "/boot", "/sys", "/bin", "/sbin", "/lib"];
             let normalized = normalize_remote_path_lexical(remote);
-            if sensitive.iter().any(|p| normalized == *p || normalized.starts_with(&format!("{p}/"))) {
+            let trimmed = normalized.trim_end_matches('/');
+            if sensitive
+                .iter()
+                .any(|p| trimmed == *p || trimmed.starts_with(&format!("{p}/")))
+            {
                 return Decision::Confirm;
             }
         }
         Decision::Allow
     }
+}
+
+/// 检查命令行中的 `rm` 是否携带递归选项（`-r`/`-R`/`-rf`/`--recursive`）。
+fn has_rm_recursive_flag(line: &str) -> bool {
+    let mut after_rm = false;
+    for tok in line.split_whitespace() {
+        if tok == "rm" || tok.ends_with("/rm") {
+            after_rm = true;
+            continue;
+        }
+        if !after_rm {
+            continue;
+        }
+        if tok == "--" {
+            break;
+        }
+        if tok == "--recursive" {
+            return true;
+        }
+        if let Some(short) = tok.strip_prefix('-') {
+            if !short.starts_with('-') && (short.contains('r') || short.contains('R')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 归一化 PTY 命令输入：应用退格字符 + 折叠反斜杠行续接。
+fn normalize_pty_command_input(data: &str) -> String {
+    let mut erased = String::with_capacity(data.len());
+    for ch in data.chars() {
+        if ch == '\x08' || ch == '\x7f' {
+            if !matches!(erased.chars().last(), Some('\n' | '\r') | None) {
+                erased.pop();
+            }
+        } else {
+            erased.push(ch);
+        }
+    }
+    erased.replace("\\\r\n", "").replace("\\\n", "")
 }
 
 impl Default for DefaultPolicy {
@@ -1065,5 +1120,61 @@ mod tests {
             ApprovalMode::Standard,
         );
         assert_eq!(d, Decision::Confirm);
+    }
+
+    #[test]
+    fn rm_flag_variants_and_no_preserve_root_denied() {
+        let p = DefaultPolicy::new();
+        assert_eq!(
+            p.authorize(&Action::send_input("s1", "rm -rf --no-preserve-root /")),
+            Decision::Deny
+        );
+        assert_eq!(
+            p.authorize(&Action::send_input("s1", "rm -r -f /")),
+            Decision::Deny
+        );
+        assert_eq!(
+            p.authorize(&Action::send_input("s1", "rm -rf /*")),
+            Decision::Deny
+        );
+        assert_eq!(
+            p.authorize(&Action::send_input("s1", "chmod -R 0777 /")),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn benign_reboot_and_dev_null_not_false_positive_denied() {
+        let p = DefaultPolicy::new();
+        assert_eq!(p.authorize(&Action::send_input("s1", "last reboot")), Decision::Allow);
+        assert_eq!(
+            p.authorize(&Action::send_input("s1", "dd if=/dev/zero of=/dev/null bs=1M count=1")),
+            Decision::Allow
+        );
+        assert_eq!(
+            p.authorize(&Action::send_input("s1", "dd if=/dev/zero of=/dev/sda bs=1M count=1")),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn sftp_upload_exact_etc_and_sudo_n_nested_sudo_require_confirm() {
+        let p = DefaultPolicy::new();
+        assert_eq!(
+            p.authorize(&Action::SftpTransfer {
+                direction: TransferDirection::Upload,
+                local: "/tmp/x".into(),
+                remote: "/etc".into(),
+            }),
+            Decision::Confirm
+        );
+        assert_eq!(
+            p.authorize(&Action::send_input("s1", "sudo -n sh -c \"sudo id\"")),
+            Decision::Confirm
+        );
+        assert_eq!(
+            p.authorize(&Action::send_input("s1", "sudo -n sleep 10 &")),
+            Decision::Confirm
+        );
     }
 }

@@ -25,7 +25,9 @@ use tokio::sync::mpsc;
 use termbridge::application::host_policy::{default_config_path, HostPolicyResolver};
 use termbridge::application::hosts::HostManager;
 use termbridge::application::sessions::SessionManager;
+use termbridge::domain::credential::{CredentialProvider, NoopCredentialProvider};
 use termbridge::domain::provider::{PtySize, TerminalProvider};
+use termbridge::infrastructure::credential::HelperCredentialProvider;
 use termbridge::infrastructure::persistent::PersistentProvider;
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -70,15 +72,28 @@ enum Command {
         /// 本地 session ID
         session_id: String,
     },
-    /// 列出运行中的 MCP server instance（ADR-0018）
+    /// 管理运行中的 MCP server instance（ADR-0018）：`termbridge mcp list`
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+    /// 管理 MCP server 上的 session（ADR-0018）：`termbridge session list|approve`
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+    /// 向后兼容别名：`termbridge mcp-list`（请使用 `termbridge mcp list`）
+    #[command(hide = true)]
     McpList,
-    /// 列出 MCP server 上的 session（ADR-0018）
+    /// 向后兼容别名：`termbridge session-list`（请使用 `termbridge session list`）
+    #[command(hide = true)]
     SessionList {
         /// 可选：指定 MCP instance ID（默认连第一个）
         #[arg(long)]
         instance: Option<String>,
     },
-    /// 批准 session 进入 unrestricted 模式（ADR-0018）
+    /// 向后兼容别名：`termbridge session-approve`（请使用 `termbridge session approve`）
+    #[command(hide = true)]
     SessionApprove {
         /// session ID
         session_id: String,
@@ -88,13 +103,39 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum McpAction {
+    /// 列出运行中的 MCP server instance
+    List,
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// 列出 MCP server 上的 session
+    List {
+        /// 可选：指定 MCP instance ID（默认连第一个）
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// 批准 session 进入 unrestricted 模式（或切回 standard）
+    Approve {
+        /// session ID
+        session_id: String,
+        /// 目标模式：unrestricted（默认）或 standard
+        #[arg(long, default_value = "unrestricted")]
+        mode: String,
+        /// 可选：指定 MCP instance ID（默认连第一个）
+        #[arg(long)]
+        instance: Option<String>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    // 启动时检查是否有新版本（与 termbridge-mcp 一致：本地缓存 + 24h 限频 +
-    // 后台刷新，仅提示不自动安装；TERMBRIDGE_NO_UPDATE_CHECK=1 可关闭）
+    // 先解析 CLI 参数，避免 --version / --help 触发更新检查与写缓存
+    let cli = Cli::parse();
     termbridge::infrastructure::update_check::check_for_updates();
 
-    let cli = Cli::parse();
     match cli.command {
         Command::Hosts => cmd_hosts(),
         Command::Policy { host } => cmd_policy(host.as_deref()),
@@ -102,10 +143,21 @@ async fn main() -> Result<()> {
         Command::Sessions { host } => cmd_sessions(&host).await,
         Command::Attach { host, session_id } => cmd_attach(&host, &session_id).await,
         Command::Detach { session_id } => cmd_detach(&session_id),
+        Command::Mcp { action } => match action {
+            McpAction::List => cmd_mcp_list(),
+        },
+        Command::Session { action } => match action {
+            SessionAction::List { instance } => cmd_session_list(instance.as_deref()).await,
+            SessionAction::Approve {
+                session_id,
+                mode,
+                instance,
+            } => cmd_session_approve(&session_id, &mode, instance.as_deref()).await,
+        },
         Command::McpList => cmd_mcp_list(),
         Command::SessionList { instance } => cmd_session_list(instance.as_deref()).await,
         Command::SessionApprove { session_id, instance } => {
-            cmd_session_approve(&session_id, instance.as_deref()).await
+            cmd_session_approve(&session_id, "unrestricted", instance.as_deref()).await
         }
     }
 }
@@ -186,7 +238,7 @@ fn cmd_policy(host: Option<&str>) -> Result<()> {
             hosts.sort_unstable();
             println!("{:<20} {:<10} {:<10}", "HOST", "AUTH", "SESSION");
             for alias in hosts {
-                let p = resolver.resolve(alias, None, None);
+                let p = resolver.resolve(&alias, None, None);
                 println!("{:<20} {:<10} {:<10}", alias, p.auth, p.session);
             }
             println!("hint: hosts not listed above use system defaults (auth = auto, session = standard)");
@@ -199,9 +251,21 @@ fn cmd_policy(host: Option<&str>) -> Result<()> {
 // sessions
 // ───────────────────────────────────────────────────────────────────────────
 
-async fn cmd_sessions(host: &str) -> Result<()> {
+/// 构建 CLI 用 SessionManager：接入 HostPolicyResolver + HelperCredentialProvider（若可用），
+/// 让 `termbridge connect` 同样支持 `hosts.toml` 与 `auth = "password"` 主机。
+fn build_cli_session_manager() -> SessionManager {
     let provider = Arc::new(PersistentProvider::default()) as Arc<dyn TerminalProvider>;
-    let mgr = SessionManager::new(provider);
+    let host_policy = HostPolicyResolver::load_default();
+    let credential_provider: Arc<dyn CredentialProvider> =
+        match HelperCredentialProvider::new() {
+            Ok(h) => Arc::new(h),
+            Err(_) => Arc::new(NoopCredentialProvider),
+        };
+    SessionManager::with_host_policy(provider, host_policy, credential_provider)
+}
+
+async fn cmd_sessions(host: &str) -> Result<()> {
+    let mgr = build_cli_session_manager();
     let sessions = mgr
         .list_remote_sessions(&host.to_string())
         .await
@@ -212,7 +276,7 @@ async fn cmd_sessions(host: &str) -> Result<()> {
     }
     println!("{:<10} {:<20} {:<10}", "ID", "NAME", "STATE");
     for s in sessions {
-        let id_short = &s.id[..s.id.len().min(8)];
+        let id_short: String = s.id.chars().take(8).collect();
         println!(
             "{:<10} {:<20} {:<10}",
             id_short,
@@ -228,27 +292,25 @@ async fn cmd_sessions(host: &str) -> Result<()> {
 // ───────────────────────────────────────────────────────────────────────────
 
 async fn cmd_connect(host: &str) -> Result<()> {
-    let provider = Arc::new(PersistentProvider::default()) as Arc<dyn TerminalProvider>;
-    let mgr = Arc::new(SessionManager::new(provider));
+    let mgr = Arc::new(build_cli_session_manager());
 
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    // 遵循 hosts.toml 策略（对 auth=password 主机不强行要求 persistent）
     let session_id = mgr
         .open_session(
             &host.to_string(),
             Some(PtySize { rows, cols }),
-            // CLI connect 命令语义 = 显式开 persistent session（ADR-0017 §2.4：
-            // explicit > host policy——用户选择 connect 即显式要求 persistent）
-            Some(true),
+            None,
             Some(format!("cli-{ts}")),
         )
         .await
         .context("open_session failed")?;
 
-    let id_short = &session_id[..session_id.len().min(8)];
+    let id_short: String = session_id.chars().take(8).collect();
     println!("Connected to {host} (session: {id_short})");
 
     let result = interactive_terminal(Arc::clone(&mgr), &session_id).await;
@@ -266,8 +328,7 @@ async fn cmd_connect(host: &str) -> Result<()> {
 // ───────────────────────────────────────────────────────────────────────────
 
 async fn cmd_attach(host: &str, remote_session_id: &str) -> Result<()> {
-    let provider = Arc::new(PersistentProvider::default()) as Arc<dyn TerminalProvider>;
-    let mgr = Arc::new(SessionManager::new(provider));
+    let mgr = Arc::new(build_cli_session_manager());
 
     let session_id = mgr
         .attach_remote_session(
@@ -278,7 +339,7 @@ async fn cmd_attach(host: &str, remote_session_id: &str) -> Result<()> {
         .await
         .context("attach_remote_session failed")?;
 
-    let id_short = &session_id[..session_id.len().min(8)];
+    let id_short: String = session_id.chars().take(8).collect();
     println!("Attached to {remote_session_id} (local session: {id_short})");
 
     let result = interactive_terminal(Arc::clone(&mgr), &session_id).await;
@@ -317,8 +378,15 @@ async fn interactive_terminal(
     mgr.prepare_for_raw_mode(session_id)
         .context("prepare_for_raw_mode failed")?;
 
-    // 2. 进入 raw mode
+    // 2. 进入 raw mode（RAII Drop 守卫：异常/panic/早退路径必定恢复终端状态）
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            crossterm::terminal::disable_raw_mode().ok();
+        }
+    }
     crossterm::terminal::enable_raw_mode().context("enable_raw_mode failed")?;
+    let _raw_guard = RawModeGuard;
 
     // 3. 同步当前终端尺寸到远端 PTY
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
@@ -330,43 +398,43 @@ async fn interactive_terminal(
     let running = Arc::new(AtomicBool::new(true));
 
     // 5. spawn 事件读取线程（blocking: crossterm poll + read）
-    //    用 crossterm event 系统同时处理键盘和 resize，避免与 tokio::stdin 竞争
-    //    （在 raw mode 下，crossterm event 和 tokio stdin 都从同一终端读取，会互相抢数据）
     let running_clone = Arc::clone(&running);
     let event_thread = std::thread::spawn(move || {
         while running_clone.load(Ordering::Relaxed) {
-            if let Ok(true) = crossterm::event::poll(std::time::Duration::from_millis(100)) {
-                match crossterm::event::read() {
+            match crossterm::event::poll(std::time::Duration::from_millis(100)) {
+                Ok(true) => match crossterm::event::read() {
                     Ok(crossterm::event::Event::Key(key)) => {
-                        // Windows 会产生 Press/Repeat/Release，只处理 Press 和 Repeat
                         use crossterm::event::KeyEventKind;
                         if matches!(
                             key.kind,
                             KeyEventKind::Press | KeyEventKind::Repeat
                         ) {
                             if let Some(bytes) = key_event_to_bytes(key) {
-                                let _ = input_tx.blocking_send(bytes);
+                                if input_tx.blocking_send(bytes).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
                     Ok(crossterm::event::Event::Resize(cols, rows)) => {
                         let _ = resize_tx.blocking_send((cols, rows));
                     }
-                    _ => {}
-                }
+                    Ok(_) => {}
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
             }
         }
     });
 
     // 6. spawn write task: 键盘输入 → write_raw → 远端 PTY
-    //    input_rx 关闭（事件线程退出 / stdin EOF）时，write_task 结束，
-    //    通过 select! 让主循环感知并退出（否则主循环会卡在 read_raw 等 PTY EOF）
     let mgr_write = Arc::clone(&mgr);
     let sid_write = session_id.to_string();
     let mut write_task = tokio::spawn(async move {
         while let Some(bytes) = input_rx.recv().await {
             if let Err(e) = mgr_write.write_raw(&sid_write, &bytes).await {
-                eprintln!("write_raw error: {e}");
+                eprint!("write_raw error: {e}\r\n");
                 break;
             }
         }
@@ -378,7 +446,7 @@ async fn interactive_terminal(
     let resize_task = tokio::spawn(async move {
         while let Some((cols, rows)) = resize_rx.recv().await {
             if let Err(e) = mgr_resize.resize(&sid_resize, cols, rows).await {
-                eprintln!("resize error: {e}");
+                eprint!("resize error: {e}\r\n");
             }
         }
     });
@@ -450,12 +518,32 @@ fn key_event_to_bytes(key: crossterm::event::KeyEvent) -> Option<Vec<u8>> {
     let code = key.code;
     let mods = key.modifiers;
 
-    // Ctrl+letter → 0x01-0x1a
+    // Windows AltGr 会上报 CONTROL | ALT + 可打印符号（如 @ { } [ ] \ | ~），
+    // 不能加 ESC 前缀也不能转控制字符（W6）
+    if mods.contains(KeyModifiers::CONTROL) && mods.contains(KeyModifiers::ALT) {
+        if let KeyCode::Char(c) = code {
+            if !c.is_ascii_alphabetic() {
+                return Some(c.to_string().into_bytes());
+            }
+        }
+    }
+
+    // Ctrl+letter / Ctrl+符号 → 0x00-0x1f
     if mods.contains(KeyModifiers::CONTROL) {
         if let KeyCode::Char(c) = code {
             let lower = c.to_ascii_lowercase();
-            if ('a'..='z').contains(&lower) {
-                return Some(vec![(lower as u8) - b'a' + 1]);
+            let ctrl_byte = match lower {
+                'a'..='z' => Some((lower as u8) - b'a' + 1),
+                '@' | ' ' => Some(0x00),
+                '[' => Some(0x1b),
+                '\\' => Some(0x1c),
+                ']' => Some(0x1d),
+                '^' | '6' => Some(0x1e),
+                '_' | '/' => Some(0x1f),
+                _ => None,
+            };
+            if let Some(b) = ctrl_byte {
+                return Some(vec![b]);
             }
         }
     }
@@ -492,7 +580,19 @@ fn key_code_to_bytes(code: crossterm::event::KeyCode) -> Option<Vec<u8>> {
         KeyCode::PageDown => Some(b"\x1b[6~".to_vec()),
         KeyCode::Delete => Some(b"\x1b[3~".to_vec()),
         KeyCode::Insert => Some(b"\x1b[2~".to_vec()),
-        _ => None, // F-keys 等暂不处理
+        KeyCode::F(1) => Some(b"\x1bOP".to_vec()),
+        KeyCode::F(2) => Some(b"\x1bOQ".to_vec()),
+        KeyCode::F(3) => Some(b"\x1bOR".to_vec()),
+        KeyCode::F(4) => Some(b"\x1bOS".to_vec()),
+        KeyCode::F(5) => Some(b"\x1b[15~".to_vec()),
+        KeyCode::F(6) => Some(b"\x1b[17~".to_vec()),
+        KeyCode::F(7) => Some(b"\x1b[18~".to_vec()),
+        KeyCode::F(8) => Some(b"\x1b[19~".to_vec()),
+        KeyCode::F(9) => Some(b"\x1b[20~".to_vec()),
+        KeyCode::F(10) => Some(b"\x1b[21~".to_vec()),
+        KeyCode::F(11) => Some(b"\x1b[23~".to_vec()),
+        KeyCode::F(12) => Some(b"\x1b[24~".to_vec()),
+        _ => None,
     }
 }
 
@@ -547,14 +647,22 @@ async fn control_ipc_call(
         Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
     ) = connect_endpoint_split(&info.endpoint).await?;
 
+    const IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
     // 3. HELLO token 认证
     let hello = serde_json::json!({"token": &info.token});
-    writer.write_all(format!("{hello}\n").as_bytes()).await?;
-    writer.flush().await?;
+    tokio::time::timeout(IPC_TIMEOUT, async {
+        writer.write_all(format!("{hello}\n").as_bytes()).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("control IPC HELLO write timed out"))??;
 
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
-    reader.read_line(&mut line).await?;
+    tokio::time::timeout(IPC_TIMEOUT, reader.read_line(&mut line))
+        .await
+        .map_err(|_| anyhow::anyhow!("control IPC HELLO read timed out"))??;
     let hello_resp: serde_json::Value = serde_json::from_str(line.trim())?;
     if hello_resp.get("ok") != Some(&serde_json::Value::Bool(true)) {
         anyhow::bail!("HELLO authentication failed: {}", hello_resp);
@@ -563,9 +671,15 @@ async fn control_ipc_call(
     // 4. 发请求
     line.clear();
     let req = serde_json::json!({"id": 1, "method": method, "params": params});
-    writer.write_all(format!("{req}\n").as_bytes()).await?;
-    writer.flush().await?;
-    reader.read_line(&mut line).await?;
+    tokio::time::timeout(IPC_TIMEOUT, async {
+        writer.write_all(format!("{req}\n").as_bytes()).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("control IPC request write timed out"))??;
+    tokio::time::timeout(IPC_TIMEOUT, reader.read_line(&mut line))
+        .await
+        .map_err(|_| anyhow::anyhow!("control IPC response read timed out"))??;
     let resp: serde_json::Value = serde_json::from_str(line.trim())?;
     if resp.get("ok") == Some(&serde_json::Value::Bool(true)) {
         Ok(resp["result"].clone())
@@ -670,20 +784,27 @@ fn cmd_mcp_list() -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<10} {:<8} {:<15} {:<20}",
+        "{:<20} {:<8} {:<15} {:<20}",
         "INSTANCE", "PID", "TRANSPORT", "ENDPOINT"
     );
-    println!("{:-<60}", "");
+    println!("{:-<70}", "");
     for i in &instances {
-        // 从 endpoint 提取末尾段作为 instance 标识（如 mcp-abc123.sock）
-        let id = i
+        // 剥离 "termbridge-mcp-" / "mcp-" 前缀和 ".sock" 后缀，提取唯一 <pid>-<rand>
+        //（修复 Windows 上所有管道名均截断成 "termbrid" 导致 --instance 不可用的问题，W6）
+        let raw_seg = i
             .endpoint
             .rsplit(|c| c == '/' || c == '\\')
             .next()
             .unwrap_or(&i.endpoint);
-        let id_short = &id[..id.len().min(8)];
+        let cleaned = raw_seg
+            .strip_prefix("termbridge-mcp-")
+            .or_else(|| raw_seg.strip_prefix("mcp-"))
+            .unwrap_or(raw_seg)
+            .strip_suffix(".sock")
+            .unwrap_or(raw_seg);
+        let id_short: String = cleaned.chars().take(18).collect();
         println!(
-            "{:<10} {:<8} {:<15} {:<20}",
+            "{:<20} {:<8} {:<15} {:<20}",
             id_short, i.pid, i.transport, i.endpoint
         );
     }
@@ -707,7 +828,7 @@ async fn cmd_session_list(instance: Option<&str>) -> Result<()> {
     println!("{:-<70}", "");
     for s in sessions {
         let id = s["id"].as_str().unwrap_or("?");
-        let id_short = &id[..id.len().min(20)];
+        let id_short: String = id.chars().take(20).collect();
         println!(
             "{:<20} {:<20} {:<10} {:<15}",
             id_short,
@@ -719,21 +840,20 @@ async fn cmd_session_list(instance: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// termbridge session approve <session_id> —— 批准 session 进入 unrestricted 模式
-async fn cmd_session_approve(session_id: &str, instance: Option<&str>) -> Result<()> {
+/// termbridge session approve <session_id> —— 批准 session 进入 unrestricted（或恢复 standard）模式
+async fn cmd_session_approve(session_id: &str, mode: &str, instance: Option<&str>) -> Result<()> {
     let result = control_ipc_call(
         instance,
         "session.set_approval_mode",
-        serde_json::json!({"session_id": session_id, "mode": "unrestricted"}),
+        serde_json::json!({"session_id": session_id, "mode": mode}),
     )
     .await?;
-    println!(
-        "✓ session {} approved: {}",
-        session_id,
-        result["approval_mode"].as_str().unwrap_or("?")
-    );
-    println!("  TermBridge will skip command-level policy (sudo, rm -rf, etc.) for this session.");
-    println!("  This does NOT bypass SSH credentials or remote server permissions.");
-    println!("  Approval resets when the session closes.");
+    let applied = result["approval_mode"].as_str().unwrap_or("?");
+    println!("✓ session {} approval mode set to: {}", session_id, applied);
+    if applied == "unrestricted" {
+        println!("  Confirm guardrails (sudo, rm -rf /tmp, etc.) are skipped for this session.");
+        println!("  Hard-deny rules (rm -rf /, mkfs, dd of=/dev/) and SSH/path safety remain enforced.");
+        println!("  Approval resets when the session closes.");
+    }
     Ok(())
 }

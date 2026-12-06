@@ -1,27 +1,28 @@
-//! rmcp MCP server —— 21 工具映射到 application 层（§6 / §7.4 Phase 1-2 / Phase 3-B / Phase 4-A / Phase 5-A-B / ADR-0009 / agentd 升级路径）
+//! rmcp MCP server —— 22 工具映射到 application 层（§6 / §7.4 Phase 1-2 / Phase 3-B / Phase 4-A / Phase 5-A-B / ADR-0009 / agentd 升级路径）
 //!
 //! 工具：
 //! 1. `list_hosts`            → HostManager::list_hosts
-//! 2. `open_session`          → SessionManager::open_session
-//! 3. `send_input`            → SessionManager::send_input
-//! 4. `read_output`           → SessionManager::read_output
-//! 5. `send_control`          → SessionManager::send_control
-//! 6. `close_session`         → SessionManager::close_session
-//! 7. `sftp_transfer`         → SessionManager::sftp_transfer（Phase 1，upload/download）
-//! 8. `sftp_mkdir`            → SessionManager::sftp_mkdir（Phase 2）
-//! 9. `sftp_list`             → SessionManager::sftp_list（Phase 2）
-//! 10. `sftp_remove`          → SessionManager::sftp_remove（Phase 2）
-//! 11. `sftp_chmod`           → SessionManager::sftp_chmod（Phase 2）
-//! 12. `list_remote_sessions` → SessionManager::list_remote_sessions（Phase 3-B）
-//! 13. `attach_remote_session` → SessionManager::attach_remote_session（Phase 3-B）
-//! 14. `detach_session`       → SessionManager::detach_session（Phase 3-B）
-//! 15. `get_session_timeline` → SessionManager::get_session_timeline（Phase 4-A）
-//! 16. `sftp_transfer_dir`    → SessionManager::sftp_transfer_dir（Phase 5-A，目录递归）
-//! 17. `detect_remote_env`    → SessionManager::detect_remote_env（Phase 5-B，远端环境检测）
-//! 18. `bootstrap_host`       → BootstrapHost::bootstrap（ADR-0009，首次 SSH key 部署）
-//! 19. `reconnect_session`    → SessionManager::reconnect_session（Phase 6-A，ADR-0010，断线重连）
-//! 20. `resize`               → SessionManager::resize（调整 PTY 尺寸）
-//! 21. `restart_remote_daemon` → SessionManager::restart_remote_daemon（agentd 升级路径，重启远端 daemon）
+//! 2. `list_sessions`         → SessionManager::list_sessions
+//! 3. `open_session`          → SessionManager::open_session
+//! 4. `send_input`            → SessionManager::send_input
+//! 5. `read_output`           → SessionManager::read_output
+//! 6. `send_control`          → SessionManager::send_control
+//! 7. `close_session`         → SessionManager::close_session
+//! 8. `sftp_transfer`         → SessionManager::sftp_transfer（Phase 1，upload/download）
+//! 9. `sftp_mkdir`            → SessionManager::sftp_mkdir（Phase 2）
+//! 10. `sftp_list`            → SessionManager::sftp_list（Phase 2）
+//! 11. `sftp_remove`          → SessionManager::sftp_remove（Phase 2）
+//! 12. `sftp_chmod`           → SessionManager::sftp_chmod（Phase 2）
+//! 13. `list_remote_sessions` → SessionManager::list_remote_sessions（Phase 3-B）
+//! 14. `attach_remote_session` → SessionManager::attach_remote_session（Phase 3-B）
+//! 15. `detach_session`       → SessionManager::detach_session（Phase 3-B）
+//! 16. `get_session_timeline` → SessionManager::get_session_timeline（Phase 4-A）
+//! 17. `sftp_transfer_dir`    → SessionManager::sftp_transfer_dir（Phase 5-A，目录递归）
+//! 18. `detect_remote_env`    → SessionManager::detect_remote_env（Phase 5-B，远端环境检测）
+//! 19. `bootstrap_host`       → BootstrapHost::bootstrap（ADR-0009，首次 SSH key 部署）
+//! 20. `reconnect_session`    → SessionManager::reconnect_session（Phase 6-A，ADR-0010，断线重连）
+//! 21. `resize`               → SessionManager::resize（调整 PTY 尺寸）
+//! 22. `restart_remote_daemon` → SessionManager::restart_remote_daemon（agentd 升级路径，重启远端 daemon）
 //!
 //! 错误格式（§6.1）：`CallToolResult::structured_error({code, message, retriable})`
 //! 成功格式：`CallToolResult::structured({工具特定结构})`
@@ -225,6 +226,9 @@ pub struct SftpListParams {
     pub session_id: String,
     /// Remote directory path to list. Must exist. Path policy enforced.
     pub remote_path: String,
+    /// Max number of entries to return (default 500). Prevents huge directories from overflowing LLM context.
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// sftp_remove 参数（Phase 2）
@@ -281,7 +285,7 @@ pub struct DetachSessionParams {
 pub struct GetSessionTimelineParams {
     /// Session ID returned by open_session
     pub session_id: String,
-    /// Return only the most recent N events. Omit to return all (up to ring capacity, default 1000).
+    /// Return only the most recent N events (default 50, up to ring capacity 1000).
     pub limit: Option<usize>,
 }
 
@@ -346,6 +350,26 @@ struct HostEntryDto {
 }
 
 #[derive(Serialize)]
+struct ListSessionsResult {
+    sessions: Vec<SessionSummaryDto>,
+}
+
+#[derive(Serialize)]
+struct SessionSummaryDto {
+    session_id: String,
+    host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    state: String,
+    rows: u16,
+    cols: u16,
+    written: u64,
+    approval_mode: String,
+    created_at: u64,
+    last_activity: u64,
+}
+
+#[derive(Serialize)]
 struct OpenSessionResult {
     session_id: String,
 }
@@ -393,6 +417,8 @@ struct RemoteEntryDto {
 struct SftpListResult {
     path: String,
     entries: Vec<RemoteEntryDto>,
+    total_entries: usize,
+    truncated: bool,
 }
 
 /// sftp_mkdir / sftp_remove / sftp_chmod 成功返回（Phase 2）
@@ -499,6 +525,31 @@ impl TermBridgeServer {
         ok_result(ListHostsResult { hosts })
     }
 
+    /// List all local sessions currently managed by this MCP server instance.
+    #[tool(
+        description = "List all active/lost terminal sessions managed by this MCP server instance (session_id, host, name, state, PTY size, written bytes, approval_mode). Useful after context compaction or when managing multiple sessions."
+    )]
+    fn list_sessions(&self) -> CallToolResult {
+        let sessions = self
+            .session_manager
+            .list_sessions()
+            .into_iter()
+            .map(|s| SessionSummaryDto {
+                session_id: s.id,
+                host: s.host,
+                name: s.name,
+                state: format!("{:?}", s.state).to_lowercase(),
+                rows: s.pty_size.rows,
+                cols: s.pty_size.cols,
+                written: s.written,
+                approval_mode: s.approval_mode.as_str().to_string(),
+                created_at: s.created_at,
+                last_activity: s.last_activity,
+            })
+            .collect();
+        ok_result(ListSessionsResult { sessions })
+    }
+
     /// Open a new terminal session to an SSH host.
     #[tool(
         description = "Open a new terminal session to an SSH host. Resolves host alias via `ssh -G`, connects via SSH, opens PTY + shell. Set persistent=true to use remote daemon for cross-restart session persistence (deploys termbridge-agentd if needed). Returns session_id for subsequent operations."
@@ -508,8 +559,22 @@ impl TermBridgeServer {
         Parameters(params): Parameters<OpenSessionParams>,
     ) -> CallToolResult {
         let pty_size = match (params.rows, params.cols) {
-            (Some(r), Some(c)) => Some(PtySize { rows: r, cols: c }),
-            _ => None,
+            (None, None) => None,
+            (rows, cols) => {
+                let default = PtySize::default();
+                let r = rows.unwrap_or(default.rows);
+                let c = cols.unwrap_or(default.cols);
+                if r == 0 || c == 0 {
+                    return CallToolResult::structured_error(json!(ToolError {
+                        code: "INVALID_ARGUMENT".to_string(),
+                        message: format!(
+                            "PTY rows and cols must be > 0 (got rows={r}, cols={c})"
+                        ),
+                        retriable: false,
+                    }));
+                }
+                Some(PtySize { rows: r, cols: c })
+            }
         };
         // persistent=None 透传给 SessionManager，由 host policy 解析默认值
         // （ADR-0017 §2.4：explicit > host policy > system default）
@@ -626,6 +691,16 @@ impl TermBridgeServer {
         description = "Resize a terminal session's PTY dimensions (cols x rows). Sends a window-change request to the remote PTY. Useful when the terminal UI layout changes."
     )]
     async fn resize(&self, Parameters(params): Parameters<ResizeParams>) -> CallToolResult {
+        if params.cols == 0 || params.rows == 0 {
+            return CallToolResult::structured_error(json!(ToolError {
+                code: "INVALID_ARGUMENT".to_string(),
+                message: format!(
+                    "PTY cols and rows must be > 0 (got cols={}, rows={})",
+                    params.cols, params.rows
+                ),
+                retriable: false,
+            }));
+        }
         match self
             .session_manager
             .resize(&params.session_id, params.cols, params.rows)
@@ -721,17 +796,22 @@ impl TermBridgeServer {
 
     /// List remote directory contents via SFTP (Phase 2).
     #[tool(
-        description = "List remote directory contents via SFTP. Returns entry names, types (file/dir), sizes, and permissions. Path must exist. Path policy enforced."
+        description = "List remote directory contents via SFTP. Returns entry names, types (file/dir), sizes, and permissions (capped at limit, default 500, with total_entries and truncated fields). Path must exist. Path policy enforced."
     )]
     async fn sftp_list(&self, Parameters(params): Parameters<SftpListParams>) -> CallToolResult {
+        const DEFAULT_SFTP_LIST_LIMIT: usize = 500;
+        let limit = params.limit.unwrap_or(DEFAULT_SFTP_LIST_LIMIT).max(1);
         match self
             .session_manager
             .sftp_list(&params.session_id, params.remote_path.clone())
             .await
         {
             Ok(entries) => {
+                let total_entries = entries.len();
+                let truncated = total_entries > limit;
                 let dtos: Vec<RemoteEntryDto> = entries
                     .into_iter()
+                    .take(limit)
                     .map(|e| RemoteEntryDto {
                         name: e.name,
                         is_dir: e.is_dir,
@@ -743,6 +823,8 @@ impl TermBridgeServer {
                 ok_result(SftpListResult {
                     path: params.remote_path,
                     entries: dtos,
+                    total_entries,
+                    truncated,
                 })
             }
             Err(e) => err_result(&e),
@@ -864,15 +946,17 @@ impl TermBridgeServer {
 
     /// Get session execution timeline (Phase 4-A).
     #[tool(
-        description = "Get session execution timeline: ordered list of command/output/control/state events with timestamps and cursor metadata. Used for debugging (what was sent, what came back) and AI context. Output content stays in RingBuffer; timeline only records byte ranges."
+        description = "Get session execution timeline: ordered list of command/output/control/state events with timestamps and cursor metadata (defaults to most recent 50 events when limit is omitted). Used for debugging (what was sent, what came back) and AI context. Output content stays in RingBuffer; timeline only records byte ranges."
     )]
     async fn get_session_timeline(
         &self,
         Parameters(params): Parameters<GetSessionTimelineParams>,
     ) -> CallToolResult {
+        const DEFAULT_TIMELINE_LIMIT: usize = 50;
+        let limit = Some(params.limit.unwrap_or(DEFAULT_TIMELINE_LIMIT));
         match self
             .session_manager
-            .get_session_timeline(&params.session_id, params.limit)
+            .get_session_timeline(&params.session_id, limit)
         {
             Ok(events) => ok_result(GetSessionTimelineResult { events }),
             Err(e) => err_result(&e),
@@ -980,7 +1064,7 @@ impl TermBridgeServer {
     /// on a Ready/Closing/Closed session returns `not_lost`. If reconnect
     /// fails, the old session is closed and a new `open_session` is required.
     #[tool(
-        description = "Reconnect a lost session. Re-establishes SSH connection + PTY. Buffer history is not preserved (starts fresh). Attempts to restore previous working directory via cd. Only works on Lost sessions."
+        description = "Reconnect a lost standard (non-persistent) session. Re-establishes SSH connection + PTY while reusing session_id. Buffer history and previous working directory are NOT preserved (starts fresh). Only works on Lost standard sessions; for persistent sessions use list_remote_sessions + attach_remote_session instead."
     )]
     async fn reconnect_session(
         &self,
@@ -1030,7 +1114,7 @@ impl ServerHandler for TermBridgeServer {
                 "termbridge-mcp",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions("TermBridge: Remote terminal bridge for AI agents. Open a session to an SSH host, send commands, read output, send control characters (Ctrl+C etc.), transfer files via SFTP (upload/download), create/list/delete remote directories and files, change permissions (chmod), and close when done.")
+            .with_instructions("TermBridge: Remote terminal runtime for AI agents. Discover hosts (list_hosts) and local sessions (list_sessions), bootstrap first-time SSH key auth (bootstrap_host), open standard or persistent daemon sessions (open_session, list_remote_sessions, attach_remote_session, detach_session, restart_remote_daemon), interact via raw PTY bytes (send_input, read_output, send_control, resize, get_session_timeline), recover lost standard sessions (reconnect_session), detect remote environment (detect_remote_env), and transfer or manage files via SFTP (sftp_transfer, sftp_transfer_dir, sftp_mkdir, sftp_list, sftp_remove, sftp_chmod — supported on both standard and persistent sessions). Close sessions when done (close_session).")
     }
 }
 

@@ -76,7 +76,7 @@ MCP 客户端直接配置，无需手动下载二进制：
 ├── SKILL.md                  Agent Skill
 ├── README.txt                快速开始
 └── resources/agentd/
-    └── linux-x86_64/         远端 daemon（musl 静态，任意 Linux 发行版可运行；bootstrap_host 自动部署，无需手动操作）
+    └── linux-x86_64/         远端 daemon（musl 静态，任意 Linux 发行版可运行；open_session(persistent=true) 自动部署，无需手动操作）
 ```
 
 ### 方式三：从源码构建
@@ -157,9 +157,9 @@ Agent: 我需要连接 my-server，请先 bootstrap。
 
 > 完整流程见 [docs/getting-started.md](docs/getting-started.md)。
 
-## 工具列表（20 个）
+## 工具列表（22 个）
 
-TermBridge 向 MCP 客户端暴露 20 个工具，按功能分类：
+TermBridge 向 MCP 客户端暴露 22 个工具，按功能分类：
 
 > `get_info`（MCP `initialize` 握手返回的 serverInfo 元数据）不是 `tools/list` 中的工具，
 > 不计数在内。
@@ -174,7 +174,8 @@ TermBridge 向 MCP 客户端暴露 20 个工具，按功能分类：
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `open_session` | `host`, `persistent?` | 建立 SSH + PTY session，返回 `session_id`。`persistent=true` 启用远端 daemon 跨重启保活 |
+| `list_sessions` | （无） | 列出当前 MCP 实例管理的所有本地 session（`session_id` / `host` / `name` / `state` / PTY 尺寸 / `written` / `approval_mode`） |
+| `open_session` | `host`, `persistent?`, `rows?`, `cols?`, `name?` | 建立 SSH + PTY session，返回 `session_id`。`persistent=true` 启用远端 daemon 跨重启保活 |
 | `send_input` | `session_id`, `data` | 发送文本到 PTY stdin（`\n` 为回车，立即发送不等命令完成） |
 | `read_output` | `session_id`, `wait_for?`/`tail_lines?`/`since_cursor?`, `timeout_secs?`, `strip_ansi?` | 读取 PTY 输出，支持 4 种模式：settle / wait_for / tail_lines / since_cursor。`strip_ansi=true` 剥离终端控制序列（CSI/OSC/DCS），RingBuffer 保留 raw bytes 不变。返回含 `session_state` 字段（`ready`/`lost`/`closing`/`closed`），Agent 据此感知断线 |
 | `send_control` | `session_id`, `control_key` | 发送控制键：`ctrl+c` / `ctrl+d` / `ctrl+z` / `tab` / `enter` / `escape` |
@@ -188,7 +189,7 @@ TermBridge 向 MCP 客户端暴露 20 个工具，按功能分类：
 |---|---|
 | `sftp_transfer` | 单文件 upload / download（download 用原子写：temp + fsync + rename） |
 | `sftp_mkdir` | 创建远端目录（mode 为八进制字符串如 `"755"`） |
-| `sftp_list` | 列出远端目录内容（名称/类型/大小/权限） |
+| `sftp_list` | 列出远端目录内容（名称/类型/大小/权限；支持 `limit`，默认 500，返回 `total_entries` 与 `truncated`） |
 | `sftp_remove` | 删除远端文件或目录（`recursive=true` 删目录树，系统目录受保护） |
 | `sftp_chmod` | 修改远端文件/目录权限（mode 为八进制字符串如 `"644"`） |
 | `sftp_transfer_dir` | 递归上传/下载目录，自动创建目标目录，跳过符号链接，返回传输文件数 |
@@ -206,6 +207,7 @@ TermBridge 向 MCP 客户端暴露 20 个工具，按功能分类：
 | `list_remote_sessions` | 列出远端 daemon 上的所有 session（含已 detach 的） |
 | `attach_remote_session` | attach 到远端已存在的 session（跨 MCP 重连） |
 | `detach_session` | detach persistent session（保留远端 PTY，释放本地连接） |
+| `restart_remote_daemon` | 重新部署并重启远端 `termbridge-agentd`（升级后生效；会终止旧 daemon 上的 session） |
 
 ### Observability
 
@@ -436,6 +438,9 @@ TermBridge Runtime 支持三种消费者，全部遵守 Agent Terminal Protocol�
 | [0015](docs/adr/0015-provider-api-freeze.md) | Provider API 冻结 | Accepted |
 | [0016](docs/adr/0016-runtime-freeze.md) | Runtime Freeze | Accepted |
 | [0017](docs/adr/0017-host-connection-policy.md) | Host Connection Policy | Accepted |
+| [0018](docs/adr/0018-local-control-plane.md) | Local Control Plane | Accepted |
+| [0019](docs/adr/0019-unix-credential-prompt-fallback.md) | Unix Credential Prompt Fallback | Accepted |
+| [0020](docs/adr/0020-platform-binary-compatibility-baseline.md) | Platform Binary Compatibility Baseline | Accepted |
 
 ## 项目结构
 
